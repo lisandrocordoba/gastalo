@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Trash2 } from 'lucide-react';
 import type { AccountWithBalance, Category, RecurringItem } from '../types';
+import { ConfirmDialog } from './ConfirmDialog';
+import { Modal } from './Modal';
 
 export interface RecurringPayload {
   name: string;
@@ -57,9 +59,22 @@ export function RecurringModal({
   const [active, setActive] = useState(true);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [error, setError] = useState('');
   const prevOpenRef = useRef(false);
   const prevEditingIdRef = useRef<string | null>(null);
+  const initialDraftRef = useRef('');
+  const keepEditingBtnRef = useRef<HTMLButtonElement>(null);
+
+  const nameId = useId();
+  const accountFieldId = useId();
+  const amountFieldId = useId();
+  const categoryFieldId = useId();
+  const startMonthFieldId = useId();
+  const dayOfMonthFieldId = useId();
+  const errorId = useId();
 
   useEffect(() => {
     const currentEditingId = editing?.id ?? null;
@@ -72,14 +87,32 @@ export function RecurringModal({
     if (!open || (!justOpened && !editingChangedWhileOpen)) return;
 
     setError('');
+    setDeleteError('');
+    setConfirmDeleteOpen(false);
+    setConfirmDiscard(false);
     if (editing) {
+      const nextAmount = String(editing.amount);
+      const nextAccId = editing.account_id || fallbackAccountId;
+      const nextCatId = editing.category_id ?? fallbackCategoryId;
+      const nextStart = editing.start_month ?? '';
+      const nextDay = editing.day_of_month ? String(editing.day_of_month) : '';
+      const nextActive = editing.active === 1;
       setName(editing.name);
-      setAmount(String(editing.amount));
-      setAccountId(editing.account_id || fallbackAccountId);
-      setCategoryId(editing.category_id ?? fallbackCategoryId);
-      setStartMonth(editing.start_month ?? '');
-      setDayOfMonth(editing.day_of_month ? String(editing.day_of_month) : '');
-      setActive(editing.active === 1);
+      setAmount(nextAmount);
+      setAccountId(nextAccId);
+      setCategoryId(nextCatId);
+      setStartMonth(nextStart);
+      setDayOfMonth(nextDay);
+      setActive(nextActive);
+      initialDraftRef.current = JSON.stringify({
+        name: editing.name,
+        amount: nextAmount,
+        accountId: nextAccId,
+        categoryId: nextCatId,
+        startMonth: nextStart,
+        dayOfMonth: nextDay,
+        active: nextActive,
+      });
     } else {
       const targetAccId =
         defaultAccountId && accounts.some((a) => a.id === defaultAccountId)
@@ -92,10 +125,47 @@ export function RecurringModal({
       setStartMonth(defaultStartMonth);
       setDayOfMonth('');
       setActive(true);
+      initialDraftRef.current = JSON.stringify({
+        name: '',
+        amount: '',
+        accountId: targetAccId,
+        categoryId: fallbackCategoryId,
+        startMonth: defaultStartMonth,
+        dayOfMonth: '',
+        active: true,
+      });
     }
-  }, [open, editing, defaultAccountId, defaultStartMonth, accounts, fallbackAccountId, fallbackCategoryId]);
+  }, [
+    open,
+    editing,
+    defaultAccountId,
+    defaultStartMonth,
+    accounts,
+    fallbackAccountId,
+    fallbackCategoryId,
+  ]);
 
-  if (!open) return null;
+  const currentDraft = JSON.stringify({
+    name,
+    amount,
+    accountId,
+    categoryId,
+    startMonth,
+    dayOfMonth,
+    active,
+  });
+  const isDirty = open && initialDraftRef.current !== '' && currentDraft !== initialDraftRef.current;
+
+  const requestClose = () => {
+    if (saving || deleting) return;
+    if (isDirty && !confirmDiscard) {
+      setConfirmDiscard(true);
+      window.requestAnimationFrame(() => keepEditingBtnRef.current?.focus());
+      return;
+    }
+    setConfirmDiscard(false);
+    onClose();
+  };
 
   const chosenAcc = accounts.find((a) => a.id === accountId);
   const chosenCurrency = chosenAcc?.currency ?? editing?.currency ?? 'ARS';
@@ -156,59 +226,61 @@ export function RecurringModal({
     }
   };
 
-  const handleDelete = async () => {
+  const executeDelete = async () => {
     if (!editing) return;
-    if (!window.confirm(`¿Eliminar "${editing.name}"? Los pagos ya registrados no se borran.`)) {
-      return;
-    }
     setDeleting(true);
+    setDeleteError('');
     setError('');
     try {
       await onDelete(editing.id);
+      setConfirmDeleteOpen(false);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo eliminar el gasto fijo');
+      setDeleteError(err instanceof Error ? err.message : 'No se pudo eliminar el gasto fijo');
     } finally {
       setDeleting(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/75 p-4 backdrop-blur-xs">
-      <div className="my-auto w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl">
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-semibold text-white">
-            {editing ? `Editar: ${editing.name}` : 'Nuevo gasto fijo / suscripción'}
-          </h3>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+    <>
+      <Modal
+        open={open}
+        onClose={requestClose}
+        title={editing ? `Editar: ${editing.name}` : 'Nuevo gasto fijo / suscripción'}
+      >
+        <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
           <div>
-            <label className="mb-1 block text-xs text-zinc-400">Nombre</label>
+            <label htmlFor={nameId} className="mb-1 block text-xs font-medium text-[#a1a9b8]">
+              Nombre
+            </label>
             <input
+              id={nameId}
+              data-autofocus
               type="text"
               required
+              aria-invalid={Boolean(error && !name.trim())}
+              aria-describedby={error ? errorId : undefined}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Ej: Internet, Gimnasio, Streaming..."
-              className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500"
+              className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-3 py-2 text-sm text-[#f3f5f8] placeholder:text-[#8b95a7] focus:border-[var(--filter-accent)]"
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Cuenta o tarjeta</label>
+              <label
+                htmlFor={accountFieldId}
+                className="mb-1 block text-xs font-medium text-[#a1a9b8]"
+              >
+                Cuenta o tarjeta
+              </label>
               <select
+                id={accountFieldId}
                 value={accountId}
                 onChange={(e) => setAccountId(e.target.value)}
-                className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500"
+                className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
               >
                 {accounts.map((a) => (
                   <option key={a.id} value={a.id}>
@@ -219,26 +291,40 @@ export function RecurringModal({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Monto ({chosenCurrency})</label>
+              <label
+                htmlFor={amountFieldId}
+                className="mb-1 block text-xs font-medium text-[#a1a9b8]"
+              >
+                Monto ({chosenCurrency})
+              </label>
               <input
+                id={amountFieldId}
                 type="number"
                 step="0.01"
                 min="0.01"
                 required
+                aria-invalid={Boolean(error && Number(amount) <= 0)}
+                aria-describedby={error ? errorId : undefined}
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="0"
-                className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 tabular-nums outline-none focus:border-emerald-500"
+                className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-3 py-2 text-sm text-[#f3f5f8] tabular-nums placeholder:text-[#8b95a7] focus:border-[var(--filter-accent)]"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-zinc-400">Categoría</label>
+            <label
+              htmlFor={categoryFieldId}
+              className="mb-1 block text-xs font-medium text-[#a1a9b8]"
+            >
+              Categoría
+            </label>
             <select
+              id={categoryFieldId}
               value={categoryId}
               onChange={(e) => setCategoryId(e.target.value)}
-              className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500"
+              className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
             >
               {expenseCategories.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -248,70 +334,116 @@ export function RecurringModal({
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">
+              <label
+                htmlFor={startMonthFieldId}
+                className="mb-1 block text-xs font-medium text-[#a1a9b8]"
+              >
                 {isCreditCard ? 'Primer resumen' : 'Desde mes'}
               </label>
               <input
+                id={startMonthFieldId}
                 type="month"
                 value={startMonth}
                 onChange={(e) => setStartMonth(e.target.value)}
-                className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500"
+                className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">
+              <label
+                htmlFor={dayOfMonthFieldId}
+                className="mb-1 block text-xs font-medium text-[#a1a9b8]"
+              >
                 {isCreditCard ? 'Día aprox. de cobro (opc.)' : 'Día de vencimiento (opc.)'}
               </label>
               <input
+                id={dayOfMonthFieldId}
                 type="number"
                 min="1"
                 max="31"
                 value={dayOfMonth}
                 onChange={(e) => setDayOfMonth(e.target.value)}
                 placeholder="Opcional"
-                className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-emerald-500"
+                className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-3 py-2 text-sm text-[#f3f5f8] tabular-nums placeholder:text-[#8b95a7] focus:border-[var(--filter-accent)]"
               />
             </div>
           </div>
 
           {isCreditCard && (
-            <p className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-200/90">
+            <p className="rounded-xl border border-white/12 bg-[var(--bg-surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
               En tarjetas, el mes de resumen manda: la suscripción aparecerá para confirmar con 1 clic desde ese resumen. El día es solo referencia para fechar el cargo.
             </p>
           )}
 
           {editing && (
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+            <label className="flex min-h-[38px] cursor-pointer items-center gap-2 text-xs text-[#d3dae6]">
               <input
                 type="checkbox"
                 checked={active}
                 onChange={(e) => setActive(e.target.checked)}
-                className="rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                className="rounded border-white/20 bg-[#0b0d10] accent-[var(--filter-accent)]"
               />
               Activo (incluir en proyecciones y resúmenes futuros)
             </label>
           )}
 
-          {error && <p className="text-xs text-rose-400">{error}</p>}
+          {error && (
+            <p
+              id={errorId}
+              role="alert"
+              className="rounded-xl border border-rose-400/35 bg-rose-400/10 px-3 py-2 text-xs text-[#f87171]"
+            >
+              {error}
+            </p>
+          )}
 
-          <div className="flex items-center justify-between gap-2 pt-2">
+          {confirmDiscard && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-400/12 px-3 py-2 text-xs text-[#fbbf24]"
+            >
+              <span>Tenés cambios sin guardar. ¿Descartarlos?</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  ref={keepEditingBtnRef}
+                  type="button"
+                  onClick={() => setConfirmDiscard(false)}
+                  className="min-h-[34px] rounded-lg border border-white/15 bg-[#111419] px-2.5 py-1 text-xs font-medium text-[#f3f5f8] hover:bg-[#171b22]"
+                >
+                  Seguir editando
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDiscard(false);
+                    onClose();
+                  }}
+                  className="min-h-[34px] rounded-lg bg-[#dc2626] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#ef4444]"
+                >
+                  Descartar
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
             {editing ? (
-              <div className="flex flex-col gap-0.5">
+              <div className="flex flex-col gap-1">
                 <button
                   type="button"
                   disabled={saving || deleting}
-                  onClick={handleDelete}
-                  className="inline-flex w-fit items-center gap-1 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                  onClick={() => {
+                    setDeleteError('');
+                    setConfirmDeleteOpen(true);
+                  }}
+                  className="inline-flex min-h-[40px] w-fit items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-400/10 px-3 py-2 text-xs font-medium text-[#f87171] hover:bg-rose-400/20 disabled:opacity-50"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   Eliminar
                 </button>
-                <span className="text-[10px] text-zinc-500">
-                  Eliminar no borra cargos ya registrados
-                </span>
+                <span className="text-xs text-[#8b95a7]">No borra cargos ya registrados</span>
               </div>
             ) : (
               <span />
@@ -320,22 +452,40 @@ export function RecurringModal({
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={onClose}
-                className="rounded-xl border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+                onClick={requestClose}
+                className="min-h-[40px] rounded-xl border border-white/12 px-4 py-2 text-xs font-medium text-[#d3dae6] hover:bg-white/6"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
                 disabled={saving || deleting || accounts.length === 0}
-                className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                className="min-h-[40px] rounded-xl bg-[var(--action-bg)] px-4 py-2 text-xs font-semibold text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)] disabled:opacity-50"
               >
                 {saving ? 'Guardando...' : editing ? 'Guardar cambios' : 'Crear'}
               </button>
             </div>
           </div>
         </form>
-      </div>
-    </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title="Eliminar gasto fijo"
+        message={
+          editing
+            ? `¿Eliminar "${editing.name}"? Los pagos ya registrados en el historial no se borran.`
+            : ''
+        }
+        confirmLabel="Eliminar"
+        busy={deleting}
+        error={deleteError}
+        onCancel={() => {
+          setDeleteError('');
+          setConfirmDeleteOpen(false);
+        }}
+        onConfirm={executeDelete}
+      />
+    </>
   );
 }

@@ -163,3 +163,86 @@ export function buildProjectionMonthMeta(
   }
   return parts.join(' · ');
 }
+
+/**
+ * Determines the primary display currency when no ARS accounts exist, defaulting to ARS.
+ */
+export function resolveHeadlineCurrency(
+  accounts: Pick<AccountWithBalance, 'currency'>[]
+): 'ARS' | 'USD' | 'BRL' {
+  const currencies = new Set(accounts.map((a) => a.currency.toUpperCase()));
+  if (currencies.has('ARS') || currencies.size === 0) return 'ARS';
+  if (currencies.has('USD')) return 'USD';
+  if (currencies.has('BRL')) return 'BRL';
+  return 'ARS';
+}
+
+export interface HeadlineStatusView {
+  headlineCurrency: 'ARS' | 'USD' | 'BRL';
+  liquid: number;
+  cardDebt: number;
+  netWorth: number;
+  liquiditySubtitle: string;
+  cardDebtSubtitle: string;
+  netWorthSubtitle: string;
+}
+
+/**
+ * Builds the primary currency totals and secondary-currency subtitles for CurrentStatusBar,
+ * preserving BRL/USD/ARS breakdowns even in workspaces without ARS accounts.
+ */
+export function buildHeadlineStatusView(
+  accounts: Pick<AccountWithBalance, 'type' | 'currency' | 'balance'>[],
+  thirdPartyPending: number
+): HeadlineStatusView {
+  const metrics = buildCurrentStatusMetrics(accounts, thirdPartyPending);
+  const headlineCurrency = resolveHeadlineCurrency(accounts);
+
+  const liquidByCurrency = {
+    ARS: metrics.liquidArs,
+    USD: metrics.liquidUsd,
+    BRL: metrics.liquidBrl,
+  } as const;
+  const debtByCurrency = {
+    ARS: metrics.cardDebtArs,
+    USD: metrics.cardDebtUsd,
+    BRL: metrics.cardDebtBrl,
+  } as const;
+  const netByCurrency = {
+    ARS: metrics.netWorthArs,
+    USD: metrics.netWorthUsd,
+    BRL: metrics.netWorthBrl,
+  } as const;
+
+  const secondaryOrder = (['ARS', 'USD', 'BRL'] as const).filter((c) => c !== headlineCurrency);
+  const formatSecondary = (byCur: Record<'ARS' | 'USD' | 'BRL', number>): string[] =>
+    secondaryOrder
+      .filter((c) => byCur[c] !== 0)
+      .map((c) => `${c}: ${formatMoney(byCur[c], c)}`);
+
+  const liquidExtra = formatSecondary(liquidByCurrency);
+  const debtExtra = formatSecondary(debtByCurrency);
+  const netExtra = formatSecondary(netByCurrency);
+
+  const thirdPartyLabel =
+    thirdPartyPending > 0
+      ? headlineCurrency === 'ARS'
+        ? `Por cobrar de terceros: ${formatMoney(thirdPartyPending, 'ARS')}`
+        : `Por cobrar de terceros (ARS): ${formatMoney(thirdPartyPending, 'ARS')}`
+      : null;
+
+  const netParts = [thirdPartyLabel, ...netExtra].filter((p): p is string => p !== null);
+
+  return {
+    headlineCurrency,
+    liquid: liquidByCurrency[headlineCurrency],
+    cardDebt: debtByCurrency[headlineCurrency],
+    netWorth: netByCurrency[headlineCurrency],
+    liquiditySubtitle:
+      liquidExtra.length > 0 ? liquidExtra.join(' · ') : 'Cuentas líquidas + Reservas',
+    cardDebtSubtitle:
+      debtExtra.length > 0 ? debtExtra.join(' · ') : 'Saldo acumulado en tarjetas',
+    netWorthSubtitle:
+      netParts.length > 0 ? netParts.join(' · ') : 'Liquidez menos deuda en tarjetas',
+  };
+}

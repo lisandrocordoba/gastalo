@@ -67,6 +67,32 @@ export function filterTransactions(
   });
 }
 
+const CURRENCY_ORDER = ['ARS', 'USD', 'BRL'];
+
+/**
+ * Sums prorated paid statement item amounts grouped separately per currency without mixing.
+ */
+export function summarizePaidStatementSubtotals(
+  items: Pick<PaidStatementItem, 'currency' | 'prorated_amount'>[]
+): Array<{ currency: string; total: number }> {
+  const totals = new Map<string, number>();
+  for (const item of items) {
+    const code = (item.currency || 'ARS').toUpperCase();
+    const prev = totals.get(code) ?? 0;
+    totals.set(code, Math.round((prev + item.prorated_amount) * 100) / 100);
+  }
+  return Array.from(totals.entries())
+    .sort(([a], [b]) => {
+      const idxA = CURRENCY_ORDER.indexOf(a);
+      const idxB = CURRENCY_ORDER.indexOf(b);
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return a.localeCompare(b);
+    })
+    .map(([currency, total]) => ({ currency, total }));
+}
+
 /**
  * Sorts transactions by effective date (with occurred_at and created_at tie-breakers) or amount.
  */

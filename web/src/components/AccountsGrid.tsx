@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Banknote, Check, Pencil, Plus, Scale, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Banknote, Check, Pencil, Plus, Scale, ShieldCheck, Smartphone, Star, X } from 'lucide-react';
 import { formatMoney } from '../api';
 import type { AccountWithBalance } from '../types';
 
@@ -30,6 +30,7 @@ export function AccountsGrid({
   const [draftValue, setDraftValue] = useState('');
   const [saving, setSaving] = useState(false);
   const [reconcileError, setReconcileError] = useState('');
+  const reconcileInputRef = useRef<HTMLInputElement>(null);
 
   const liquidAccounts = accounts.filter((a) => a.type !== 'credit_card');
   const hasSelectedLiquid = liquidAccounts.some((a) => a.id === selectedAccount);
@@ -38,6 +39,10 @@ export function AccountsGrid({
     setReconcileId(acc.id);
     setDraftValue(String(acc.balance));
     setReconcileError('');
+    window.requestAnimationFrame(() => {
+      reconcileInputRef.current?.focus();
+      reconcileInputRef.current?.select();
+    });
   };
 
   const cancelReconcile = () => {
@@ -64,178 +69,238 @@ export function AccountsGrid({
   };
 
   return (
-    <section>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Cuentas de Dinero (Liquidez)
-          </h2>
-          {hasSelectedLiquid && (
-            <button
-              type="button"
-              onClick={() => onSelectAccount('')}
-              className="text-xs text-emerald-400 hover:underline"
-            >
-              Limpiar filtro
-            </button>
-          )}
+    <section id="accounts-section" className="scroll-mt-24">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">Cuentas líquidas</h2>
+            {hasSelectedLiquid && (
+              <button
+                type="button"
+                onClick={() => onSelectAccount('')}
+                className="text-xs font-medium text-[var(--filter-ink)] hover:underline"
+              >
+                Limpiar filtro
+              </button>
+            )}
+          </div>
+          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+            Tocá una cuenta para filtrar movimientos.
+          </p>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="hidden text-xs text-zinc-500 sm:inline">
-            Tocá una cuenta para filtrar · ⚖️ Conciliar · ✏️ Editar
-          </span>
-          <button
-            type="button"
-            onClick={onCreateAccount}
-            className="inline-flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:bg-zinc-800"
-          >
-            <Plus className="h-3.5 w-3.5 text-emerald-400" />
-            Nueva cuenta
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onCreateAccount}
+          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/12 bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-white/25 hover:bg-[var(--bg-surface-elevated)] sm:min-h-[34px]"
+        >
+          <Plus className="h-3.5 w-3.5 text-[var(--positive)]" />
+          Nueva cuenta
+        </button>
       </div>
 
       {liquidAccounts.length === 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/40 p-4">
-          <p className="text-xs text-zinc-400">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-dashed border-white/15 bg-[var(--bg-surface-subtle)] p-4">
+          <p className="text-xs text-[var(--text-secondary)]">
             Todavía no agregaste cuentas líquidas (banco, billetera, reservas o efectivo).
           </p>
           <button
             type="button"
             onClick={onCreateAccount}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[var(--action-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)]"
           >
             <Plus className="h-3.5 w-3.5" />
             Crear cuenta
           </button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div
+          className={`grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 ${
+            reconcileId ? 'items-start' : 'items-stretch'
+          }`}
+        >
           {liquidAccounts.map((acc) => {
             const Icon = iconForType[acc.type as keyof typeof iconForType] ?? Smartphone;
-            const accent = acc.color || '#009EE3';
+            const accent = acc.color || '#64748b';
             const isNegative = acc.balance < 0;
             const isReconciling = reconcileId === acc.id;
             const isSelected = selectedAccount === acc.id;
 
+            const parsedDraft = Number(draftValue);
+            const hasValidDraft = draftValue.trim() !== '' && Number.isFinite(parsedDraft);
+            const delta = hasValidDraft ? Math.round((parsedDraft - acc.balance) * 100) / 100 : null;
+
             return (
-              <div
+              <article
                 key={acc.id}
-                onClick={() => {
-                  if (!isReconciling) {
-                    onSelectAccount(isSelected ? '' : acc.id);
+                onClick={(e) => {
+                  if (isReconciling) return;
+                  if ((e.target as HTMLElement).closest('button, input, select, textarea, a, label')) {
+                    return;
                   }
+                  onSelectAccount(isSelected ? '' : acc.id);
                 }}
-                style={{
-                  borderColor: isSelected ? undefined : `${accent}55`,
-                  backgroundImage: `linear-gradient(135deg, ${accent}20 0%, rgba(24,24,27,0.92) 55%, #09090b 100%)`,
-                }}
-                className={`rounded-2xl border p-4 transition-all duration-200 ${
-                  isReconciling ? '' : 'cursor-pointer'
-                } ${isSelected ? 'border-emerald-400/70 ring-2 ring-emerald-400/80' : ''}`}
+                className={`flex flex-col justify-between rounded-2xl border bg-[var(--bg-surface)] p-3.5 transition-colors ${
+                  !isReconciling ? 'cursor-pointer' : ''
+                } ${
+                  isSelected
+                    ? 'border-[var(--filter-border)] ring-1 ring-[var(--filter-accent)]/65'
+                    : 'border-white/10 hover:border-white/22'
+                }`}
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    disabled={isReconciling}
+                    onClick={() => onSelectAccount(isSelected ? '' : acc.id)}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl text-left disabled:cursor-default"
+                  >
                     <div
-                      className="rounded-xl border p-2"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border"
                       style={{
                         borderColor: `${accent}66`,
-                        backgroundColor: `${accent}24`,
-                        color: '#f4f4f5',
+                        backgroundColor: `${accent}20`,
+                        color: '#f3f5f8',
                       }}
                     >
-                      <Icon className="h-4 w-4" />
+                      <Icon className="h-4 w-4" aria-hidden="true" />
                     </div>
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span
-                          className="h-2 w-2 rounded-full"
-                          style={{ backgroundColor: accent }}
-                        />
-                        <p className="text-sm font-semibold text-zinc-100">
+                        <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
                           {acc.name}
-                          {acc.is_default ? ' ⭐' : ''}
-                        </p>
+                        </span>
+                        {acc.is_default ? (
+                          <span title="Cuenta principal" className="inline-flex shrink-0">
+                            <Star
+                              role="img"
+                              className="h-3.5 w-3.5 fill-[#fbbf24] text-[#fbbf24]"
+                              aria-label="Cuenta principal"
+                            />
+                          </span>
+                        ) : null}
                         {isSelected && (
-                          <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                          <span className="shrink-0 rounded-md bg-[var(--filter-surface)] px-1.5 py-0.5 text-xs font-semibold text-[var(--filter-ink)]">
                             Filtrando
                           </span>
                         )}
                       </div>
-                      <p className="text-[11px] uppercase text-zinc-400">{acc.currency}</p>
+                      <p className="text-xs uppercase text-[var(--text-muted)]">{acc.currency}</p>
                     </div>
-                  </div>
+                  </button>
+
                   {!isReconciling && (
-                    <div
-                      className="flex items-center gap-1"
-                      onClick={(e) => e.stopPropagation()}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onEditAccount(acc);
+                      }}
+                      aria-label={`Editar ${acc.name}`}
+                      title="Editar cuenta"
+                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition hover:bg-white/8 hover:text-[var(--text-primary)] sm:min-h-[34px] sm:min-w-[34px]"
                     >
-                      <button
-                        type="button"
-                        onClick={() => startReconcile(acc)}
-                        title="Conciliar saldo real"
-                        className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-emerald-400"
-                      >
-                        <Scale className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onEditAccount(acc)}
-                        title="Editar cuenta"
-                        className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
                   )}
                 </div>
 
-                <p
-                  className={`mt-3 text-xl font-bold tracking-tight tabular-nums ${
-                    isNegative ? 'text-rose-400' : 'text-white'
-                  }`}
-                >
-                  {formatMoney(acc.balance, acc.currency)}
-                </p>
-
                 {isReconciling ? (
-                  <div className="mt-2 space-y-1" onClick={(e) => e.stopPropagation()}>
-                    <span className="block text-[11px] text-zinc-300">Saldo real actual:</span>
+                  <div className="mt-3 space-y-2 border-t border-white/8 pt-2.5">
+                    <label
+                      htmlFor={`reconcile-${acc.id}`}
+                      className="block text-xs font-medium text-[var(--text-subtle)]"
+                    >
+                      Saldo real actual ({acc.currency})
+                    </label>
                     <div className="flex items-center gap-1.5">
                       <input
+                        ref={reconcileInputRef}
+                        id={`reconcile-${acc.id}`}
                         type="number"
                         step="0.01"
                         value={draftValue}
                         onChange={(e) => setDraftValue(e.target.value)}
-                        className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none focus:border-emerald-500"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (delta !== 0) void submitReconcile(acc.id);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelReconcile();
+                          }
+                        }}
+                        className="min-h-[40px] w-full rounded-xl border border-white/15 bg-[var(--bg-canvas)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] tabular-nums focus:border-[var(--filter-accent)] sm:min-h-[38px]"
                       />
                       <button
                         type="button"
-                        disabled={saving}
+                        disabled={saving || delta === 0}
                         onClick={() => void submitReconcile(acc.id)}
-                        className="rounded-lg bg-emerald-600 p-1.5 text-white hover:bg-emerald-500 disabled:opacity-50"
+                        aria-label="Confirmar conciliación"
+                        title={delta === 0 ? 'Sin diferencia para registrar' : 'Confirmar conciliación'}
+                        className="inline-flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-xl bg-[var(--action-bg)] text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)] disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-[38px] sm:min-w-[38px]"
                       >
-                        <Check className="h-3.5 w-3.5" />
+                        <Check className="h-4 w-4" />
                       </button>
                       <button
                         type="button"
                         disabled={saving}
                         onClick={cancelReconcile}
-                        className="rounded-lg bg-zinc-800 p-1.5 text-zinc-300 hover:bg-zinc-700 disabled:opacity-50"
+                        aria-label="Cancelar conciliación"
+                        className="inline-flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[var(--bg-surface-elevated)] text-[var(--text-subtle)] transition hover:bg-white/10 disabled:opacity-50 sm:min-h-[38px] sm:min-w-[38px]"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <X className="h-4 w-4" />
                       </button>
                     </div>
+                    {delta !== null && (
+                      <p className="text-xs tabular-nums text-[var(--text-secondary)]">
+                        {delta === 0 ? (
+                          'Sin diferencia respecto al saldo registrado'
+                        ) : (
+                          <>
+                            Ajuste a registrar:{' '}
+                            <span
+                              className={`font-semibold ${
+                                delta > 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                              }`}
+                            >
+                              {delta > 0 ? '+' : ''}
+                              {formatMoney(delta, acc.currency)}
+                            </span>
+                          </>
+                        )}
+                      </p>
+                    )}
                     {reconcileError && (
-                      <p className="text-[11px] text-rose-400">{reconcileError}</p>
+                      <p role="alert" className="text-xs text-[var(--negative)]">
+                        {reconcileError}
+                      </p>
                     )}
                   </div>
                 ) : (
-                  <p className="mt-1 text-[11px] text-zinc-400 tabular-nums">
-                    Saldo inicial: {formatMoney(acc.initial_balance, acc.currency)}
-                  </p>
+                  <div className="mt-2.5 flex items-baseline justify-between gap-2">
+                    <p
+                      className={`text-base font-bold tracking-tight tabular-nums sm:text-lg ${
+                        isNegative ? 'text-[var(--negative)]' : 'text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {formatMoney(acc.balance, acc.currency)}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startReconcile(acc);
+                      }}
+                      aria-label={`Conciliar saldo de ${acc.name}`}
+                      className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-white/[0.06] hover:text-[var(--text-primary)] sm:min-h-[34px]"
+                    >
+                      <Scale className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Conciliar</span>
+                    </button>
+                  </div>
                 )}
-              </div>
+              </article>
             );
           })}
         </div>

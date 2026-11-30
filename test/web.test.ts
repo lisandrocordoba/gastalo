@@ -8,17 +8,25 @@ import type {
 } from '../web/src/types';
 import {
   buildCurrentStatusMetrics,
+  buildHeadlineStatusView,
   buildProjectionMonthMeta,
   buildProjectionTitle,
   buildSummarySubtitles,
 } from '../web/src/utils/dashboardViewModel';
-import { defaultCardStatementMonth } from '../web/src/utils/cardDates';
-import { formatMoney } from '../web/src/utils/format';
+import { addMonths, defaultCardStatementMonth } from '../web/src/utils/cardDates';
+import {
+  formatDateEs,
+  formatMoney,
+  formatMonthEs,
+  formatShortDateEs,
+  formatTransactionAmountDisplay,
+} from '../web/src/utils/format';
 import {
   effectiveTransactionDate,
   filterPaidStatementItems,
   filterTransactions,
   sortTransactions,
+  summarizePaidStatementSubtotals,
   type TransactionFilterOptions,
 } from '../web/src/utils/transactionFilters';
 
@@ -508,5 +516,126 @@ describe('defaultCardStatementMonth', () => {
     expect(defaultCardStatementMonth('2026-12-15', 0)).toBe('2027-01');
     expect(defaultCardStatementMonth('2026-12-15', 32)).toBe('2027-01');
     expect(defaultCardStatementMonth('invalid-date', 20)).toMatch(/^\d{4}-\d{2}$/);
+  });
+
+  it('exports addMonths for shifting statement month selectors', () => {
+    expect(addMonths('2026-11', -1)).toBe('2026-10');
+    expect(addMonths('2026-12', 1)).toBe('2027-01');
+  });
+});
+
+describe('summarizePaidStatementSubtotals', () => {
+  it('returns empty array when no items are passed', () => {
+    expect(summarizePaidStatementSubtotals([])).toEqual([]);
+  });
+
+  it('groups prorated amounts separately per currency without mixing ARS, USD, and BRL', () => {
+    const subtotals = summarizePaidStatementSubtotals([
+      makePaidItem({ currency: 'USD', prorated_amount: 19.5 }),
+      makePaidItem({ currency: 'ars', prorated_amount: 98000 }),
+      makePaidItem({ currency: 'BRL', prorated_amount: 120.25 }),
+      makePaidItem({ currency: 'ARS', prorated_amount: 52000 }),
+      makePaidItem({ currency: 'usd', prorated_amount: 30 }),
+    ]);
+
+    expect(subtotals).toEqual([
+      { currency: 'ARS', total: 150000 },
+      { currency: 'USD', total: 49.5 },
+      { currency: 'BRL', total: 120.25 },
+    ]);
+  });
+});
+
+describe('es-AR date format helpers', () => {
+  it('formats ISO dates and YYYY-MM months into concise Spanish labels', () => {
+    expect(formatShortDateEs('2026-11-09')).toBe('9 nov');
+    expect(formatShortDateEs('2026-01-25')).toBe('25 ene');
+    expect(formatDateEs('2026-11-09')).toBe('09/11/2026');
+    expect(formatMonthEs('2026-11')).toBe('Nov 2026');
+    expect(formatMonthEs('2027-02')).toBe('Feb 2027');
+  });
+
+  it('returns invalid inputs unchanged without throwing', () => {
+    expect(formatShortDateEs('not-a-date')).toBe('not-a-date');
+    expect(formatDateEs('2026-11')).toBe('2026-11');
+    expect(formatMonthEs('2026-13')).toBe('2026-13');
+  });
+});
+
+describe('formatTransactionAmountDisplay', () => {
+  it('avoids double minus on negative adjustments and formats positive adjustments cleanly', () => {
+    expect(
+      formatTransactionAmountDisplay({ type: 'adjustment', amount: -5000, currency: 'ARS' })
+    ).toEqual({ text: '-$ 5.000', tone: 'negative' });
+
+    expect(
+      formatTransactionAmountDisplay({ type: 'adjustment', amount: 2500, currency: 'ARS' })
+    ).toEqual({ text: '+$ 2.500', tone: 'positive' });
+  });
+
+  it('formats cross-currency and same-currency transfers, expenses, income, and investments', () => {
+    expect(
+      formatTransactionAmountDisplay(
+        { type: 'transfer', amount: 120000, currency: 'ARS', to_amount: 100 },
+        'USD'
+      )
+    ).toEqual({ text: '$ 120.000 → US$ 100', tone: 'neutral' });
+
+    expect(
+      formatTransactionAmountDisplay(
+        { type: 'transfer', amount: 50000, currency: 'ARS', to_amount: null },
+        'ARS'
+      )
+    ).toEqual({ text: '$ 50.000', tone: 'neutral' });
+
+    expect(
+      formatTransactionAmountDisplay({ type: 'expense', amount: 15000, currency: 'ARS' })
+    ).toEqual({ text: '-$ 15.000', tone: 'neutral' });
+
+    expect(
+      formatTransactionAmountDisplay({ type: 'income', amount: 800, currency: 'USD' })
+    ).toEqual({ text: '+US$ 800', tone: 'positive' });
+
+    expect(
+      formatTransactionAmountDisplay({ type: 'investment', amount: 200, currency: 'BRL' })
+    ).toEqual({ text: '-R$ 200', tone: 'info' });
+  });
+});
+
+describe('buildHeadlineStatusView — non-ARS workspaces', () => {
+  it('preserves BRL subtotals and labels ARS third-party receivables when workspace only has USD and BRL', () => {
+    const accounts: AccountWithBalance[] = [
+      makeAccount({ id: 'w_usd', type: 'wallet', currency: 'USD', balance: 1500 }),
+      makeAccount({ id: 'w_brl', type: 'cash', currency: 'BRL', balance: 400 }),
+      makeAccount({ id: 'c_usd', type: 'credit_card', currency: 'USD', balance: -250 }),
+      makeAccount({ id: 'c_brl', type: 'credit_card', currency: 'BRL', balance: -100 }),
+    ];
+
+    expect(buildHeadlineStatusView(accounts, 30000)).toEqual({
+      headlineCurrency: 'USD',
+      liquid: 1500,
+      cardDebt: -250,
+      netWorth: 1250,
+      liquiditySubtitle: 'BRL: R$ 400',
+      cardDebtSubtitle: 'BRL: -R$ 100',
+      netWorthSubtitle: 'Por cobrar de terceros (ARS): $ 30.000 · BRL: R$ 300',
+    });
+  });
+
+  it('uses BRL as headline currency when workspace only has BRL accounts', () => {
+    const accounts: AccountWithBalance[] = [
+      makeAccount({ id: 'w_brl', type: 'wallet', currency: 'BRL', balance: 1200 }),
+      makeAccount({ id: 'c_brl', type: 'credit_card', currency: 'BRL', balance: -300 }),
+    ];
+
+    expect(buildHeadlineStatusView(accounts, 0)).toEqual({
+      headlineCurrency: 'BRL',
+      liquid: 1200,
+      cardDebt: -300,
+      netWorth: 900,
+      liquiditySubtitle: 'Cuentas líquidas + Reservas',
+      cardDebtSubtitle: 'Saldo acumulado en tarjetas',
+      netWorthSubtitle: 'Liquidez menos deuda en tarjetas',
+    });
   });
 });

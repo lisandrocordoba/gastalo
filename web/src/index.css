@@ -1,10 +1,52 @@
 @import "tailwindcss";
 
+:root {
+  color-scheme: dark;
+  --bg-canvas: #0b0d10;
+  --bg-surface: #111419;
+  --bg-surface-elevated: #171b22;
+  --bg-surface-subtle: #0e1116;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-default: rgba(255, 255, 255, 0.13);
+  --text-primary: #f3f5f8;
+  --text-subtle: #d3dae6;
+  --text-secondary: #a1a9b8;
+  --text-muted: #8b95a7;
+  --action-bg: #f3f5f8;
+  --action-bg-hover: #ffffff;
+  --action-ink: #0b0d10;
+  --positive: #34d399;
+  --negative: #f87171;
+  --warning: #fbbf24;
+  --investment: #a78bfa;
+  --investment-surface: rgba(167, 139, 250, 0.14);
+  --investment-border: rgba(167, 139, 250, 0.35);
+  --third-party: #2dd4bf;
+  --third-party-surface: rgba(45, 212, 191, 0.14);
+  --third-party-border: rgba(45, 212, 191, 0.35);
+  --filter-accent: #60a5fa;
+  --filter-ink: #93c5fd;
+  --filter-surface: rgba(96, 165, 250, 0.14);
+  --filter-border: rgba(96, 165, 250, 0.45);
+}
+
 @layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    scrollbar-color: #272d38 #0b0d10;
+  }
+
   body {
-    background-color: #09090b;
-    color: #f4f4f5;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    caret-color: var(--filter-accent);
+  }
+
+  ::selection {
+    background-color: rgba(96, 165, 250, 0.28);
+    color: #f3f5f8;
   }
 
   button,
@@ -13,10 +55,46 @@
   a {
     cursor: pointer;
   }
+
+  :focus-visible {
+    outline: 2px solid var(--filter-accent);
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.card-metallic {
+  background-color: #101217;
+  background-image:
+    linear-gradient(
+      125deg,
+      rgba(255, 255, 255, 0.09) 0%,
+      rgba(255, 255, 255, 0.02) 22%,
+      rgba(0, 0, 0, 0.25) 48%,
+      rgba(255, 255, 255, 0.06) 72%,
+      rgba(255, 255, 255, 0.01) 100%
+    ),
+    linear-gradient(165deg, #1b1e25 0%, #0d0f13 52%, #161920 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+    0 10px 26px -14px rgba(0, 0, 0, 0.85);
+}
+
+.card-metallic:hover {
+  background-image:
+    linear-gradient(
+      125deg,
+      rgba(255, 255, 255, 0.12) 0%,
+      rgba(255, 255, 255, 0.03) 24%,
+      rgba(0, 0, 0, 0.2) 48%,
+      rgba(255, 255, 255, 0.08) 74%,
+      rgba(255, 255, 255, 0.02) 100%
+    ),
+    linear-gradient(165deg, #20242c 0%, #0f1116 52%, #191d25 100%);
 }
 
 .recharts-wrapper,

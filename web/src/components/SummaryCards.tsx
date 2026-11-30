@@ -1,125 +1,162 @@
-import { ArrowDownRight, ArrowUpRight, Coins, CreditCard, Scale } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, Coins, CreditCard, Filter, Scale } from 'lucide-react';
 import { formatMoney } from '../api';
 import type { MonthSummary } from '../types';
 import { buildSummarySubtitles } from '../utils/dashboardViewModel';
 
+export type SummaryFlowFilter = 'income' | 'expense' | 'card_purchases' | 'investment';
+
 interface Props {
   summary: MonthSummary;
   periodLabel: string;
-  cardPurchasesFilterActive: boolean;
-  onToggleCardPurchasesFilter: () => void;
+  activeFlowFilter: SummaryFlowFilter | '';
+  onToggleFlowFilter: (filter: SummaryFlowFilter) => void;
 }
 
 export function SummaryCards({
   summary,
   periodLabel,
-  cardPurchasesFilterActive,
-  onToggleCardPurchasesFilter,
+  activeFlowFilter,
+  onToggleFlowFilter,
 }: Props) {
   const { expenseSubtitle, cardPurchasesSubtitle } = buildSummarySubtitles(summary);
 
+  const flowCards: {
+    id: SummaryFlowFilter;
+    label: string;
+    value: string;
+    subtitle: string;
+    icon: typeof ArrowUpRight;
+    valueColor: string;
+    iconColor: string;
+    rightBorderOnMobile: boolean;
+  }[] = [
+    {
+      id: 'income',
+      label: 'Ingresos',
+      value: formatMoney(summary.income),
+      subtitle: 'Entradas en ARS',
+      icon: ArrowUpRight,
+      valueColor: 'text-[var(--positive)]',
+      iconColor: 'text-[var(--positive)]',
+      rightBorderOnMobile: true,
+    },
+    {
+      id: 'expense',
+      label: 'Gastos consumo',
+      value: formatMoney(summary.expense),
+      subtitle: expenseSubtitle,
+      icon: ArrowDownRight,
+      valueColor: 'text-[var(--negative)]',
+      iconColor: 'text-[var(--negative)]',
+      rightBorderOnMobile: false,
+    },
+    {
+      id: 'card_purchases',
+      label: 'Compras con TC',
+      value: formatMoney(summary.card_purchases),
+      subtitle: cardPurchasesSubtitle,
+      icon: CreditCard,
+      valueColor: 'text-[var(--text-primary)]',
+      iconColor: 'text-[var(--text-secondary)]',
+      rightBorderOnMobile: true,
+    },
+    {
+      id: 'investment',
+      label: 'Invertido',
+      value: formatMoney(summary.investment),
+      subtitle: 'Excluido de consumo',
+      icon: Coins,
+      valueColor: 'text-[var(--investment)]',
+      iconColor: 'text-[var(--investment)]',
+      rightBorderOnMobile: false,
+    },
+  ];
+
   return (
-    <section>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          Resumen del período · <span className="text-zinc-200">{periodLabel}</span>
-        </h2>
-        <span className="text-[11px] text-zinc-500">
-          Flujo real · TC impacta al pagar el resumen
+    <section id="summary-section" className="scroll-mt-24">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            Panorama del período ·{' '}
+            <span className="font-medium text-[var(--text-secondary)]">{periodLabel}</span>
+          </h2>
+          <span className="rounded-md border border-white/10 bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+            ARS
+          </span>
+        </div>
+        <span className="text-xs text-[var(--text-muted)]">
+          Flujo real · tocá una métrica para filtrar movimientos
         </span>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-4 transition-colors duration-200 hover:border-zinc-700">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-400">Ingresos</span>
-            <span className="rounded-lg border border-[#FBC02D]/25 bg-[#FBC02D]/10 p-1.5">
-              <ArrowUpRight className="h-4 w-4 text-[#FBC02D]" />
-            </span>
-          </div>
-          <p className="mt-2 text-lg font-bold tracking-tight text-[#FBC02D] tabular-nums sm:text-xl">
-            {formatMoney(summary.income)}
-          </p>
-        </div>
-
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-4 transition-colors duration-200 hover:border-zinc-700">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-400">Gastos consumo</span>
-            <span className="rounded-lg border border-[#F44336]/25 bg-[#F44336]/10 p-1.5">
-              <ArrowDownRight className="h-4 w-4 text-[#F44336]" />
-            </span>
-          </div>
-          <p className="mt-2 text-lg font-bold tracking-tight text-[#F44336] tabular-nums sm:text-xl">
-            {formatMoney(summary.expense)}
-          </p>
-          <p className="mt-0.5 text-[11px] text-zinc-400 tabular-nums">
-            {expenseSubtitle}
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={onToggleCardPurchasesFilter}
-          title="Clic para filtrar compras hechas con tarjeta de crédito en el período"
-          className={`rounded-2xl border p-4 text-left transition-all duration-200 ${
-            cardPurchasesFilterActive
-              ? 'border-violet-400/70 bg-violet-950/25 ring-1 ring-violet-400/60'
-              : 'border-zinc-800 bg-zinc-900/75 hover:border-violet-500/50'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-medium text-zinc-400">Compras con TC</span>
-              {cardPurchasesFilterActive && (
-                <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-300">
-                  Filtrando
+      <div className="grid grid-cols-2 divide-y divide-white/8 overflow-hidden rounded-2xl border border-white/10 bg-[var(--bg-surface-subtle)] lg:grid-cols-5 lg:divide-x lg:divide-y-0">
+        {flowCards.map((card) => {
+          const Icon = card.icon;
+          const active = activeFlowFilter === card.id;
+          return (
+            <button
+              key={card.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onToggleFlowFilter(card.id)}
+              className={`group flex flex-col justify-between p-3.5 text-left transition-colors ${
+                card.rightBorderOnMobile ? 'border-r border-white/8 lg:border-r-0' : ''
+              } ${
+                active
+                  ? 'bg-[var(--filter-surface)] ring-1 ring-inset ring-[var(--filter-border)]'
+                  : 'hover:bg-white/[0.04]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  {card.label}
                 </span>
-              )}
-            </div>
-            <span className="rounded-lg border border-violet-500/30 bg-violet-500/15 p-1.5">
-              <CreditCard className="h-4 w-4 text-violet-300" />
-            </span>
-          </div>
-          <p className="mt-2 text-lg font-bold tracking-tight text-violet-300 tabular-nums sm:text-xl">
-            {formatMoney(summary.card_purchases)}
-          </p>
-          <p className="mt-0.5 text-[11px] text-zinc-400 tabular-nums">{cardPurchasesSubtitle}</p>
-        </button>
+                {active ? (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-[var(--filter-surface)] px-1.5 py-0.5 text-xs font-semibold text-[var(--filter-ink)]">
+                    <Filter className="h-3 w-3" aria-hidden="true" />
+                    Activo
+                  </span>
+                ) : (
+                  <Icon
+                    className={`h-4 w-4 shrink-0 transition-transform group-hover:scale-105 ${card.iconColor}`}
+                    aria-hidden="true"
+                  />
+                )}
+              </div>
+              <p
+                className={`mt-1.5 text-lg font-bold tracking-tight tabular-nums sm:text-xl ${card.valueColor}`}
+              >
+                {card.value}
+              </p>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)] tabular-nums">
+                {card.subtitle}
+              </p>
+            </button>
+          );
+        })}
 
-        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-4 transition-colors duration-200 hover:border-zinc-700">
+        <div className="col-span-2 p-3.5 lg:col-span-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-400">Invertido</span>
-            <span className="rounded-lg border border-[#FF4081]/25 bg-[#FF4081]/10 p-1.5">
-              <Coins className="h-4 w-4 text-[#FF4081]" />
+            <span className="text-xs font-medium text-[var(--text-secondary)]">
+              Balance del período
             </span>
-          </div>
-          <p className="mt-2 text-lg font-bold tracking-tight text-[#FF4081] tabular-nums sm:text-xl">
-            {formatMoney(summary.investment)}
-          </p>
-          <p className="mt-0.5 text-[11px] text-zinc-400">Excluido de consumo</p>
-        </div>
-
-        <div className="col-span-2 rounded-2xl border border-zinc-800 bg-zinc-900/75 p-4 transition-colors duration-200 hover:border-zinc-700 lg:col-span-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-zinc-400">Balance del período</span>
-            <span className="rounded-lg border border-sky-500/25 bg-sky-500/10 p-1.5">
-              <Scale
-                className={`h-4 w-4 ${summary.net >= 0 ? 'text-sky-400' : 'text-amber-400'}`}
-              />
-            </span>
+            <Scale
+              className={`h-4 w-4 ${summary.net >= 0 ? 'text-[var(--positive)]' : 'text-[var(--warning)]'}`}
+              aria-hidden="true"
+            />
           </div>
           <p
-            className={`mt-2 text-lg font-bold tracking-tight tabular-nums sm:text-xl ${
-              summary.net >= 0 ? 'text-sky-400' : 'text-amber-400'
+            className={`mt-1.5 text-lg font-bold tracking-tight tabular-nums sm:text-xl ${
+              summary.net >= 0 ? 'text-[var(--positive)]' : 'text-[var(--warning)]'
             }`}
           >
             {formatMoney(summary.net)}
           </p>
-          {summary.investment > 0 && (
-            <p className="mt-0.5 text-[11px] text-zinc-400 tabular-nums">
-              Post-inv: {formatMoney(summary.net_after_investment)}
-            </p>
-          )}
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
+            {summary.investment > 0
+              ? `Luego de invertir: ${formatMoney(summary.net_after_investment)}`
+              : 'Ingresos menos consumo'}
+          </p>
         </div>
       </div>
     </section>
