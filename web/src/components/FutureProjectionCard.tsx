@@ -1,43 +1,55 @@
 import { useState } from 'react';
-import { CalendarClock, Plus, Settings2, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { CalendarClock, Coins, Plus, Settings2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { formatMoney } from '../api';
-import type { AccountWithBalance, FutureProjection, RecurringItem } from '../types';
-import { buildProjectionMonthMeta, buildProjectionTitle } from '../utils/dashboardViewModel';
+import type { AccountWithBalance, FutureProjection, FxSnapshot, RecurringItem } from '../types';
+import {
+  buildProjectionMonthMeta,
+  buildProjectionTitle,
+  formatFxEquivalent,
+} from '../utils/dashboardViewModel';
 import { formatMonthEs } from '../utils/format';
 
 interface Props {
   projection: FutureProjection;
   recurringItems: RecurringItem[];
   accounts: AccountWithBalance[];
+  fx?: FxSnapshot | null;
   embedded?: boolean;
   showFooterActions?: boolean;
   onAddRecurring: () => void;
   onManageRecurring: () => void;
+  onOpenFxSettings?: () => void;
 }
 
 export function FutureProjectionCard({
   projection,
   recurringItems,
   accounts,
+  fx,
   embedded = false,
   showFooterActions = true,
   onAddRecurring,
   onManageRecurring,
+  onOpenFxSettings,
 }: Props) {
   const [selectedMonthIdx, setSelectedMonthIdx] = useState(0);
   const firstMonth = projection.months[0];
   const activeMonth = projection.months[selectedMonthIdx] ?? firstMonth;
   const hasSavings = accounts.some((a) => a.type === 'savings');
+  const monthHasForeign = (m: FutureProjection['months'][number] | undefined) =>
+    Boolean(
+      m &&
+        ((m.recurring_usd_total_amount ?? 0) > 0 ||
+          (m.recurring_brl_total_amount ?? 0) > 0 ||
+          (m.installments_usd_total_amount ?? 0) > 0 ||
+          (m.installments_brl_total_amount ?? 0) > 0)
+    );
+  const anyForeignCommitments = projection.months.some((m) => monthHasForeign(m));
   const hasCommitments = Boolean(
-    firstMonth &&
-      (firstMonth.total_committed > 0 ||
-        firstMonth.recurring_usd_total_amount > 0 ||
-        (firstMonth.recurring_brl_total_amount ?? 0) > 0)
+    firstMonth && (firstMonth.total_committed > 0 || monthHasForeign(firstMonth))
   );
-  const hasForeignRecurring = Boolean(
-    firstMonth &&
-      (firstMonth.recurring_usd_total_amount > 0 ||
-        (firstMonth.recurring_brl_total_amount ?? 0) > 0)
+  const firstMonthHasUnconvertedForeign = Boolean(
+    firstMonth && monthHasForeign(firstMonth) && (firstMonth.fx_estimated_ars ?? 0) <= 0
   );
   const covered = projection.next_month_coverage_delta >= 0;
   const projectionTitle = buildProjectionTitle(accounts);
@@ -53,6 +65,10 @@ export function FutureProjectionCard({
           (activeMonth.recurring_brl_total_amount ?? 0) > 0)
     );
 
+  const fxChipLabel = fx?.usd_to_ars
+    ? `USD ${fx.source_label}: ${formatMoney(fx.usd_to_ars, 'ARS')}`
+    : 'Sin cotización USD';
+
   return (
     <div
       className={
@@ -63,9 +79,30 @@ export function FutureProjectionCard({
     >
       {!embedded ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <CalendarClock className="h-4 w-4 text-[var(--text-secondary)]" aria-hidden="true" />
             <h3 className="text-sm font-semibold text-[var(--text-primary)]">{projectionTitle}</h3>
+            {anyForeignCommitments &&
+              (onOpenFxSettings ? (
+                <button
+                  type="button"
+                  onClick={onOpenFxSettings}
+                  title="Configurar cotización de referencia para convertir USD y BRL"
+                  className={`inline-flex min-h-[26px] items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium tabular-nums transition ${
+                    fx?.usd_to_ars
+                      ? 'border-white/12 bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] hover:border-white/25 hover:text-[var(--text-primary)]'
+                      : 'border-amber-400/35 bg-amber-400/12 text-[#fbbf24] hover:border-amber-400/60'
+                  }`}
+                >
+                  <Coins className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>{fxChipLabel}</span>
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)] tabular-nums">
+                  <Coins className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  {fxChipLabel}
+                </span>
+              ))}
           </div>
 
           {!hasSavings ? (
@@ -88,14 +125,14 @@ export function FutureProjectionCard({
                 <>
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                   {firstMonth ? formatMonthEs(firstMonth.month) : ''} cubierto
-                  {hasForeignRecurring ? ' en ARS' : ''} (+
+                  {firstMonthHasUnconvertedForeign ? ' en ARS' : ''} (+
                   {formatMoney(projection.next_month_coverage_delta)})
                 </>
               ) : (
                 <>
                   <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                   Falta reservar {formatMoney(Math.abs(projection.next_month_coverage_delta))}{' '}
-                  {hasForeignRecurring ? 'en ARS ' : ''}para{' '}
+                  {firstMonthHasUnconvertedForeign ? 'en ARS ' : ''}para{' '}
                   {firstMonth ? formatMonthEs(firstMonth.month) : ''}
                 </>
               )}
@@ -111,7 +148,7 @@ export function FutureProjectionCard({
                 {projectionTitle}:{' '}
                 <span className="font-medium text-[#34d399]">
                   margen +{formatMoney(projection.next_month_coverage_delta)}
-                  {hasForeignRecurring ? ' (ARS)' : ''}
+                  {firstMonthHasUnconvertedForeign ? ' (ARS)' : ''}
                 </span>
               </>
             ) : (
@@ -119,7 +156,7 @@ export function FutureProjectionCard({
                 {projectionTitle}:{' '}
                 <span className="font-medium text-[#fbbf24]">
                   falta reservar {formatMoney(Math.abs(projection.next_month_coverage_delta))}
-                  {hasForeignRecurring ? ' (ARS)' : ''}
+                  {firstMonthHasUnconvertedForeign ? ' (ARS)' : ''}
                 </span>
               </>
             )}
@@ -130,6 +167,7 @@ export function FutureProjectionCard({
       <div className="-mx-4 grid grid-cols-1 divide-y divide-white/8 border-y border-white/8 bg-[var(--bg-surface-subtle)] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         {projection.months.map((m, idx) => {
           const isSelected = idx === selectedMonthIdx;
+          const totalItems = m.installments.length + m.recurring.length;
           return (
             <button
               key={m.month}
@@ -157,6 +195,17 @@ export function FutureProjectionCard({
                     }`}
                   >
                     {m.installments.length} {m.installments.length === 1 ? 'cuota' : 'cuotas'}
+                    {m.recurring.length > 0
+                      ? ` · ${m.recurring.length} ${m.recurring.length === 1 ? 'fijo' : 'fijos'}`
+                      : ''}
+                  </span>
+                ) : totalItems > 0 ? (
+                  <span
+                    className={`text-xs tabular-nums ${
+                      isSelected ? 'font-medium text-[var(--filter-ink)]' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {m.recurring.length} {m.recurring.length === 1 ? 'fijo' : 'fijos'}
                   </span>
                 ) : isSelected ? (
                   <span className="text-xs font-medium text-[var(--filter-ink)]">Seleccionado</span>
@@ -183,7 +232,11 @@ export function FutureProjectionCard({
               <div className="space-y-1.5">
                 {activeMonth.installments.map((inst) => {
                   const instAcc = accMap.get(inst.account_id);
-                  const instCurrency = instAcc?.currency ?? 'ARS';
+                  const instCurrency = inst.currency ?? instAcc?.currency ?? 'ARS';
+                  const arsEq =
+                    instCurrency !== 'ARS'
+                      ? formatFxEquivalent(inst.installment_amount, instCurrency, fx)
+                      : null;
                   return (
                     <div
                       key={`${inst.transaction_id}-${inst.installment_number}`}
@@ -195,8 +248,13 @@ export function FutureProjectionCard({
                           <span className="text-[var(--text-muted)]"> · {instAcc.name}</span>
                         )}
                       </span>
-                      <span className="shrink-0 font-medium text-[var(--text-primary)] tabular-nums">
-                        {formatMoney(inst.installment_amount, instCurrency)}
+                      <span className="shrink-0 text-right tabular-nums">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {formatMoney(inst.installment_amount, instCurrency)}
+                        </span>
+                        {arsEq && (
+                          <span className="ml-1.5 text-[var(--text-muted)]">({arsEq})</span>
+                        )}
                       </span>
                     </div>
                   );
@@ -216,6 +274,10 @@ export function FutureProjectionCard({
               <div className="space-y-1.5">
                 {activeMonthRecurring.map((rec) => {
                   const acc = accMap.get(rec.account_id);
+                  const arsEq =
+                    rec.currency !== 'ARS'
+                      ? formatFxEquivalent(rec.amount, rec.currency, fx)
+                      : null;
                   return (
                     <div
                       key={rec.id}
@@ -229,8 +291,13 @@ export function FutureProjectionCard({
                           {rec.day_of_month ? ` · día ${rec.day_of_month}` : ''}
                         </span>
                       </span>
-                      <span className="shrink-0 font-medium text-[var(--text-primary)] tabular-nums">
-                        {formatMoney(rec.amount, rec.currency)}
+                      <span className="shrink-0 text-right tabular-nums">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {formatMoney(rec.amount, rec.currency)}
+                        </span>
+                        {arsEq && (
+                          <span className="ml-1.5 text-[var(--text-muted)]">({arsEq})</span>
+                        )}
                       </span>
                     </div>
                   );

@@ -1,4 +1,4 @@
-import type { AccountWithBalance, MonthProjection, MonthSummary } from '../types';
+import type { AccountWithBalance, FxSnapshot, MonthProjection, MonthSummary } from '../types';
 import { formatMoney } from './format';
 
 export interface SummarySubtitles {
@@ -28,6 +28,13 @@ function formatForeignPlusParts(usdAmount: number, brlAmount: number): string[] 
   return parts;
 }
 
+function formatForeignIncludedParts(usdAmount: number, brlAmount: number): string[] {
+  const parts: string[] = [];
+  if (usdAmount > 0) parts.push(formatMoney(usdAmount, 'USD'));
+  if (brlAmount > 0) parts.push(formatMoney(brlAmount, 'BRL'));
+  return parts;
+}
+
 function sumBalanceByCurrency(
   accounts: Pick<AccountWithBalance, 'type' | 'currency' | 'balance'>[],
   isCard: boolean,
@@ -48,33 +55,91 @@ function formatForeignBalanceParts(usdAmount: number, brlAmount: number): string
 }
 
 /**
+ * Formats an approximate ARS equivalent for a USD/BRL amount using the active FX snapshot.
+ */
+export function formatFxEquivalent(
+  amount: number,
+  currency: string,
+  fx?: Pick<FxSnapshot, 'usd_to_ars' | 'brl_to_ars'> | null
+): string | null {
+  if (!fx || !Number.isFinite(amount) || amount === 0) return null;
+  const cur = currency.toUpperCase();
+  if (cur === 'USD' && fx.usd_to_ars && fx.usd_to_ars > 0) {
+    return `≈ ${formatMoney(Math.round(amount * fx.usd_to_ars * 100) / 100, 'ARS')}`;
+  }
+  if (cur === 'BRL' && fx.brl_to_ars && fx.brl_to_ars > 0) {
+    return `≈ ${formatMoney(Math.round(amount * fx.brl_to_ars * 100) / 100, 'ARS')}`;
+  }
+  return null;
+}
+
+/**
  * Builds secondary currency subtitles for the summary KPI cards.
  */
 export function buildSummarySubtitles(
   summary: Pick<
     MonthSummary,
-    'usd_expense' | 'brl_expense' | 'card_purchases_usd' | 'card_purchases_brl'
+    | 'usd_expense'
+    | 'brl_expense'
+    | 'expense_fx_ars'
+    | 'card_purchases_usd'
+    | 'card_purchases_brl'
+    | 'card_purchases_fx_ars'
   >
 ): SummarySubtitles {
-  const foreignExpenseParts = formatForeignPlusParts(
-    summary.usd_expense ?? 0,
-    summary.brl_expense ?? 0
-  );
-  const expenseSubtitle =
-    foreignExpenseParts.length > 0
-      ? foreignExpenseParts.join(' · ')
-      : 'Cuentas líquidas y pagos TC';
+  const usdExp = summary.usd_expense ?? 0;
+  const brlExp = summary.brl_expense ?? 0;
+  const expenseFxArs = summary.expense_fx_ars ?? 0;
 
-  const foreignCardParts = formatForeignPlusParts(
-    summary.card_purchases_usd ?? 0,
-    summary.card_purchases_brl ?? 0
-  );
-  const cardPurchasesSubtitle =
-    foreignCardParts.length > 0
-      ? `${foreignCardParts.join(' · ')} · No resta liquidez`
-      : 'Financiado · no resta liquidez';
+  let expenseSubtitle: string;
+  if (expenseFxArs > 0 && (usdExp > 0 || brlExp > 0)) {
+    const included = formatForeignIncludedParts(usdExp, brlExp).join(' · ');
+    expenseSubtitle = `Incl. ${included} (≈ ${formatMoney(expenseFxArs)})`;
+  } else {
+    const foreignExpenseParts = formatForeignPlusParts(usdExp, brlExp);
+    expenseSubtitle =
+      foreignExpenseParts.length > 0
+        ? foreignExpenseParts.join(' · ')
+        : 'Cuentas líquidas y pagos TC';
+  }
+
+  const cardUsd = summary.card_purchases_usd ?? 0;
+  const cardBrl = summary.card_purchases_brl ?? 0;
+  const cardFxArs = summary.card_purchases_fx_ars ?? 0;
+
+  let cardPurchasesSubtitle: string;
+  if (cardFxArs > 0 && (cardUsd > 0 || cardBrl > 0)) {
+    const included = formatForeignIncludedParts(cardUsd, cardBrl).join(' · ');
+    cardPurchasesSubtitle = `Incl. ${included} (≈ ${formatMoney(cardFxArs)}) · No resta liquidez`;
+  } else {
+    const foreignCardParts = formatForeignPlusParts(cardUsd, cardBrl);
+    cardPurchasesSubtitle =
+      foreignCardParts.length > 0
+        ? `${foreignCardParts.join(' · ')} · No resta liquidez`
+        : 'Financiado · no resta liquidez';
+  }
 
   return { expenseSubtitle, cardPurchasesSubtitle };
+}
+
+/**
+ * Builds the subtitle for the consolidated Savings / Investment KPI cell.
+ */
+export function buildSavingsSubtitle(
+  summary: Pick<MonthSummary, 'investment' | 'usd_savings'>
+): string {
+  const inv = summary.investment ?? 0;
+  const usd = summary.usd_savings ?? 0;
+  if (inv > 0 && usd > 0) {
+    return `Inv. ${formatMoney(inv)} · USD ${formatMoney(usd)}`;
+  }
+  if (usd > 0) {
+    return 'Compra neta de USD';
+  }
+  if (inv > 0) {
+    return 'Inversiones · excluido de consumo';
+  }
+  return 'Inversiones y compra USD';
 }
 
 /**
@@ -145,21 +210,34 @@ export function buildProjectionMonthMeta(
   m: Pick<
     MonthProjection,
     | 'installments_total_amount'
+    | 'installments_usd_total_amount'
+    | 'installments_brl_total_amount'
     | 'recurring_total_amount'
     | 'recurring_usd_total_amount'
     | 'recurring_brl_total_amount'
+    | 'fx_estimated_ars'
   >
 ): string {
   const parts = [
     `Cuotas: ${formatMoney(m.installments_total_amount)}`,
     `Fijos: ${formatMoney(m.recurring_total_amount)}`,
   ];
-  if (m.recurring_usd_total_amount > 0) {
-    parts.push(`USD: ${formatMoney(m.recurring_usd_total_amount, 'USD')}`);
-  }
-  const brl = m.recurring_brl_total_amount ?? 0;
-  if (brl > 0) {
-    parts.push(`BRL: ${formatMoney(brl, 'BRL')}`);
+  const totalUsd = (m.recurring_usd_total_amount ?? 0) + (m.installments_usd_total_amount ?? 0);
+  const totalBrl = (m.recurring_brl_total_amount ?? 0) + (m.installments_brl_total_amount ?? 0);
+  const fxEst = m.fx_estimated_ars ?? 0;
+
+  if (fxEst > 0 && (totalUsd > 0 || totalBrl > 0)) {
+    const foreignLabels: string[] = [];
+    if (totalUsd > 0) foreignLabels.push(formatMoney(totalUsd, 'USD'));
+    if (totalBrl > 0) foreignLabels.push(formatMoney(totalBrl, 'BRL'));
+    parts.push(`Incl. ${foreignLabels.join(' + ')} (≈ ${formatMoney(fxEst)})`);
+  } else {
+    if (totalUsd > 0) {
+      parts.push(`USD: ${formatMoney(totalUsd, 'USD')}`);
+    }
+    if (totalBrl > 0) {
+      parts.push(`BRL: ${formatMoney(totalBrl, 'BRL')}`);
+    }
   }
   return parts.join(' · ');
 }

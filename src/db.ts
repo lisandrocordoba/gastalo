@@ -15,6 +15,7 @@ import {
   type CategoryPatch,
   type CategoryType,
   type FutureProjection,
+  type FxRatesInput,
   type MonthProjection,
   type MonthSummary,
   type MonthlyHistoryPoint,
@@ -704,6 +705,41 @@ function processCardPaymentAllocations(
   }
 }
 
+function normalizePositiveFxRate(rate: number | null | undefined): number | null {
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : null;
+}
+
+function computeUsdSavingsAndEffectiveRate(params: {
+  arsToUsdCost: number;
+  usdBoughtQty: number;
+  usdSoldQty: number;
+  usdExpense: number;
+  refUsdRate: number | null;
+}): { usdSavingsArs: number; effectiveUsdExpenseRate: number | null } {
+  const { arsToUsdCost, usdBoughtQty, usdSoldQty, usdExpense, refUsdRate } = params;
+  const boughtRate = usdBoughtQty > 0 && arsToUsdCost > 0 ? arsToUsdCost / usdBoughtQty : null;
+  const netPurchasedUsd = Math.max(0, usdBoughtQty - usdSoldQty);
+  const netUsdSavedQty = Math.max(0, netPurchasedUsd - usdExpense);
+  const usdSavingsArs =
+    boughtRate !== null && netUsdSavedQty > 0 ? round2(netUsdSavedQty * boughtRate) : 0;
+
+  if (refUsdRate === null || usdExpense <= 0) {
+    return { usdSavingsArs, effectiveUsdExpenseRate: refUsdRate };
+  }
+
+  const passThroughUsd = Math.min(usdExpense, netPurchasedUsd);
+  const fromSavingsUsd = Math.max(0, usdExpense - passThroughUsd);
+  if (passThroughUsd > 0 && boughtRate !== null) {
+    const weightedTotalArs = passThroughUsd * boughtRate + fromSavingsUsd * refUsdRate;
+    return {
+      usdSavingsArs,
+      effectiveUsdExpenseRate: weightedTotalArs / usdExpense,
+    };
+  }
+
+  return { usdSavingsArs, effectiveUsdExpenseRate: refUsdRate };
+}
+
 export function computePeriodMetrics(
   accounts: Account[],
   transactions: Transaction[],
@@ -718,17 +754,22 @@ export function computePeriodMetrics(
     today?: string;
     precomputedAccounts?: AccountWithBalance[];
     precomputedThirdParty?: { total_pending: number; by_person: ThirdPartyBalance[] };
+    fxRates?: FxRatesInput;
   }
 ): MonthSummary {
   const { from, to, basis } = options;
   const statementMonth = options.statementMonth ?? to.slice(0, 7);
   const recurringItems = options.recurringItems ?? [];
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const cardAccounts = accounts.filter((a) => a.type === 'credit_card');
   const cardAccountMap = new Map(cardAccounts.map((a) => [a.id, a]));
   const cardAccountIds = new Set(cardAccounts.map((a) => a.id));
   const cardTxs = filterCardTransactions(cardAccountIds, transactions);
   const itemCache = new Map<string, CardStatementItem[]>();
   const paidStatementItems: PaidStatementItem[] = [];
+
+  const refUsdRate = normalizePositiveFxRate(options.fxRates?.usd_to_ars);
+  const refBrlRate = normalizePositiveFxRate(options.fxRates?.brl_to_ars);
 
   const getItems = (cardId: string, cardCurrency: string, month: string): CardStatementItem[] => {
     const key = `${cardId}:${month}`;
@@ -749,14 +790,45 @@ export function computePeriodMetrics(
 
   let income = 0;
   let expense = 0;
-  let cardPurchases = 0;
+  let expenseFxArs = 0;
+  let cardPurchasesArs = 0;
   let cardPurchasesUsd = 0;
   let cardPurchasesBrl = 0;
-  let investment = 0;
+  let investmentArs = 0;
+  let investmentUsd = 0;
+  let investmentBrl = 0;
   let usdExpense = 0;
   let brlExpense = 0;
+  let arsToUsdCost = 0;
+  let usdBoughtQty = 0;
+  let usdSoldQty = 0;
   const catTotals = new Map<string, number>();
   const tagTotals = new Map<string, number>();
+
+  const foreignDirectExpenses: Array<{
+    tx: Transaction;
+    currency: 'USD' | 'BRL';
+    amount: number;
+  }> = [];
+
+  type ForeignCardPaymentRecord =
+    | {
+        kind: 'allocated';
+        tx: Transaction;
+        card: Account;
+        currency: 'USD' | 'BRL';
+        ownItems: CardStatementItem[];
+        scale: number;
+        cashFactor: number;
+        cashExtra: number;
+      }
+    | {
+        kind: 'unallocated';
+        tx: Transaction;
+        currency: 'USD' | 'BRL';
+        amount: number;
+      };
+  const foreignCardPayments: ForeignCardPaymentRecord[] = [];
 
   for (const tx of transactions) {
     const effDate = effectiveTransactionDate(tx);
@@ -765,11 +837,28 @@ export function computePeriodMetrics(
     if (tx.type === 'income') {
       if (tx.currency === 'ARS') income += tx.amount;
     } else if (tx.type === 'investment') {
-      if (tx.currency === 'ARS') investment += tx.amount;
+      if (tx.currency === 'ARS') investmentArs += tx.amount;
+      else if (tx.currency === 'USD') investmentUsd += tx.amount;
+      else if (tx.currency === 'BRL') investmentBrl += tx.amount;
+    } else if (tx.type === 'transfer') {
+      if (
+        tx.to_account_id &&
+        !cardAccountIds.has(tx.account_id) &&
+        !cardAccountIds.has(tx.to_account_id) &&
+        hasPositiveToAmount(tx)
+      ) {
+        const dstAcc = accountMap.get(tx.to_account_id);
+        if (tx.currency === 'ARS' && dstAcc?.currency === 'USD') {
+          arsToUsdCost += tx.amount;
+          usdBoughtQty += tx.to_amount!;
+        } else if (tx.currency === 'USD' && dstAcc?.currency === 'ARS') {
+          usdSoldQty += tx.amount;
+        }
+      }
     } else if (tx.type === 'expense') {
       const isCard = cardAccountIds.has(tx.account_id);
       if (isCard) {
-        if (tx.currency === 'ARS') cardPurchases += tx.amount;
+        if (tx.currency === 'ARS') cardPurchasesArs += tx.amount;
         else if (tx.currency === 'USD') cardPurchasesUsd += tx.amount;
         else if (tx.currency === 'BRL') cardPurchasesBrl += tx.amount;
       }
@@ -778,8 +867,10 @@ export function computePeriodMetrics(
       }
       if (tx.currency === 'USD') {
         usdExpense += tx.amount;
+        foreignDirectExpenses.push({ tx, currency: 'USD', amount: tx.amount });
       } else if (tx.currency === 'BRL') {
         brlExpense += tx.amount;
+        foreignDirectExpenses.push({ tx, currency: 'BRL', amount: tx.amount });
       } else if (tx.currency === 'ARS') {
         expense += tx.amount;
         const catId = tx.category_id ?? 'otros';
@@ -805,10 +896,20 @@ export function computePeriodMetrics(
       }) => {
         if (effDate < from || effDate > to) return;
 
-        if (tx.currency === 'USD') {
-          usdExpense += round2(cashCountedOwn + cashExtra);
-        } else if (tx.currency === 'BRL') {
-          brlExpense += round2(cashCountedOwn + cashExtra);
+        if (tx.currency === 'USD' || tx.currency === 'BRL') {
+          const totalForeign = round2(cashCountedOwn + cashExtra);
+          if (tx.currency === 'USD') usdExpense += totalForeign;
+          else brlExpense += totalForeign;
+          foreignCardPayments.push({
+            kind: 'allocated',
+            tx,
+            card,
+            currency: tx.currency,
+            ownItems,
+            scale,
+            cashFactor,
+            cashExtra,
+          });
         } else if (tx.currency === 'ARS') {
           if (scale > 0) {
             for (const item of ownItems) {
@@ -851,8 +952,20 @@ export function computePeriodMetrics(
 
         if (tx.currency === 'USD') {
           usdExpense += tx.amount;
+          foreignCardPayments.push({
+            kind: 'unallocated',
+            tx,
+            currency: 'USD',
+            amount: tx.amount,
+          });
         } else if (tx.currency === 'BRL') {
           brlExpense += tx.amount;
+          foreignCardPayments.push({
+            kind: 'unallocated',
+            tx,
+            currency: 'BRL',
+            amount: tx.amount,
+          });
         } else if (tx.currency === 'ARS') {
           expense += tx.amount;
           catTotals.set('otros', (catTotals.get('otros') ?? 0) + tx.amount);
@@ -860,6 +973,97 @@ export function computePeriodMetrics(
       },
     });
   }
+
+  const { usdSavingsArs, effectiveUsdExpenseRate } = computeUsdSavingsAndEffectiveRate({
+    arsToUsdCost,
+    usdBoughtQty,
+    usdSoldQty,
+    usdExpense,
+    refUsdRate,
+  });
+
+  // Consolidate foreign liquid expenses & foreign-paid card statements into ARS using active FX
+  for (const item of foreignDirectExpenses) {
+    const rate = item.currency === 'USD' ? effectiveUsdExpenseRate : refBrlRate;
+    if (rate === null) continue;
+    const converted = item.amount * rate;
+    expense += converted;
+    expenseFxArs += converted;
+    const catId = item.tx.category_id ?? 'otros';
+    catTotals.set(catId, (catTotals.get(catId) ?? 0) + converted);
+    for (const tagId of item.tx.tags) {
+      tagTotals.set(tagId, (tagTotals.get(tagId) ?? 0) + converted);
+    }
+  }
+
+  for (const rec of foreignCardPayments) {
+    const rate = rec.currency === 'USD' ? effectiveUsdExpenseRate : refBrlRate;
+    if (rate === null) continue;
+    if (rec.kind === 'allocated') {
+      if (rec.scale > 0) {
+        for (const item of rec.ownItems) {
+          const origPortion = round2(item.installment_amount * rec.scale * rec.cashFactor);
+          const portion = round2(origPortion * rate);
+          if (portion <= 0) continue;
+          expense += portion;
+          expenseFxArs += portion;
+          const catId = item.category_id ?? 'otros';
+          catTotals.set(catId, (catTotals.get(catId) ?? 0) + portion);
+          for (const tagId of item.tags) {
+            tagTotals.set(tagId, (tagTotals.get(tagId) ?? 0) + portion);
+          }
+          paidStatementItems.push({
+            transaction_id: item.transaction_id,
+            payment_transaction_id: rec.tx.id,
+            card_account_id: rec.card.id,
+            card_account_name: rec.card.name,
+            statement_month: rec.tx.statement_month!,
+            paid_at: rec.tx.occurred_at,
+            occurred_at: item.occurred_at,
+            description: item.description,
+            category_id: item.category_id,
+            tags: [...item.tags],
+            installment_number: item.installment_number,
+            installments_total: item.installments_total,
+            installment_amount: item.installment_amount,
+            prorated_amount: portion,
+            currency: 'ARS',
+            original_currency: rec.currency,
+            original_amount: origPortion,
+          });
+        }
+      }
+      if (rec.cashExtra >= 0.01) {
+        const extraArs = round2(rec.cashExtra * rate);
+        expense += extraArs;
+        expenseFxArs += extraArs;
+        catTotals.set('otros', (catTotals.get('otros') ?? 0) + extraArs);
+      }
+    } else {
+      const converted = round2(rec.amount * rate);
+      expense += converted;
+      expenseFxArs += converted;
+      catTotals.set('otros', (catTotals.get('otros') ?? 0) + converted);
+    }
+  }
+
+  const cardPurchasesFxArs = round2(
+    (refUsdRate !== null ? cardPurchasesUsd * refUsdRate : 0) +
+      (refBrlRate !== null ? cardPurchasesBrl * refBrlRate : 0)
+  );
+  const cardPurchasesTotal = round2(cardPurchasesArs + cardPurchasesFxArs);
+
+  const investmentTotal = round2(
+    investmentArs +
+      (refUsdRate !== null ? investmentUsd * refUsdRate : 0) +
+      (refBrlRate !== null ? investmentBrl * refBrlRate : 0)
+  );
+  const savingsTotal = round2(investmentTotal + usdSavingsArs);
+  const incomeRounded = round2(income);
+  const expenseRounded = round2(expense);
+  const net = round2(incomeRounded - expenseRounded);
+  const savingsRate =
+    incomeRounded > 0 ? Math.round((net / incomeRounded) * 1000) / 10 : null;
 
   const catMap = new Map(categories.map((c) => [c.id, c]));
   const byCategory: CategoryBreakdown[] = Array.from(catTotals.entries())
@@ -909,14 +1113,20 @@ export function computePeriodMetrics(
     from,
     to,
     basis,
-    income: round2(income),
-    expense: round2(expense),
-    card_purchases: round2(cardPurchases),
+    income: incomeRounded,
+    expense: expenseRounded,
+    expense_fx_ars: round2(expenseFxArs),
+    card_purchases: cardPurchasesTotal,
+    card_purchases_ars: round2(cardPurchasesArs),
+    card_purchases_fx_ars: cardPurchasesFxArs,
     card_purchases_usd: round2(cardPurchasesUsd),
     card_purchases_brl: round2(cardPurchasesBrl),
-    investment: round2(investment),
-    net: round2(income - expense),
-    net_after_investment: round2(income - expense - investment),
+    investment: investmentTotal,
+    usd_savings: usdSavingsArs,
+    savings_total: savingsTotal,
+    savings_rate: savingsRate,
+    net,
+    net_after_investment: round2(net - savingsTotal),
     usd_expense: round2(usdExpense),
     brl_expense: round2(brlExpense),
     by_category: byCategory,
@@ -931,11 +1141,14 @@ export function computePeriodMetrics(
 }
 
 export interface MonthlyHistoryAggregateRow {
-  type: 'income' | 'expense';
+  type: 'income' | 'expense' | 'investment' | 'transfer';
+  currency?: string;
   account_id: string;
+  to_account_id?: string | null;
   occ_ym: string;
   budget_month: string | null;
   total: number;
+  to_total?: number | null;
 }
 
 export function computeMonthlyHistory(
@@ -946,15 +1159,68 @@ export function computeMonthlyHistory(
     to: string;
     basis?: AccountingBasis;
     precomputedMonthlyRows?: MonthlyHistoryAggregateRow[];
+    fxRates?: FxRatesInput;
   }
 ): MonthlyHistoryPoint[] {
   const basis = options.basis ?? 'cash';
   const months = resolveHistoryMonths(options.from, options.to);
 
-  const buckets = new Map<string, { income: number; expense: number }>(
-    months.map((m) => [m, { income: 0, expense: 0 }])
+  const refUsdRate = normalizePositiveFxRate(options.fxRates?.usd_to_ars);
+  const refBrlRate = normalizePositiveFxRate(options.fxRates?.brl_to_ars);
+
+  type BucketCardPayment =
+    | {
+        kind: 'allocated';
+        currency: 'USD' | 'BRL';
+        ownItems: CardStatementItem[];
+        scale: number;
+        cashFactor: number;
+        cashExtra: number;
+      }
+    | {
+        kind: 'unallocated';
+        currency: 'USD' | 'BRL';
+        amount: number;
+      };
+
+  interface MonthBucket {
+    income: number;
+    expenseArs: number;
+    directUsdExpense: number;
+    directBrlExpense: number;
+    cardUsdExpense: number;
+    cardBrlExpense: number;
+    foreignCardPayments: BucketCardPayment[];
+    investmentArs: number;
+    investmentUsd: number;
+    investmentBrl: number;
+    arsToUsdCost: number;
+    usdBoughtQty: number;
+    usdSoldQty: number;
+  }
+
+  const buckets = new Map<string, MonthBucket>(
+    months.map((m) => [
+      m,
+      {
+        income: 0,
+        expenseArs: 0,
+        directUsdExpense: 0,
+        directBrlExpense: 0,
+        cardUsdExpense: 0,
+        cardBrlExpense: 0,
+        foreignCardPayments: [],
+        investmentArs: 0,
+        investmentUsd: 0,
+        investmentBrl: 0,
+        arsToUsdCost: 0,
+        usdBoughtQty: 0,
+        usdSoldQty: 0,
+      },
+    ])
   );
 
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const cardAccounts = accounts.filter((a) => a.type === 'credit_card');
   const cardAccountMap = new Map(cardAccounts.map((a) => [a.id, a]));
   const cardAccountIds = new Set(cardAccounts.map((a) => a.id));
@@ -966,26 +1232,77 @@ export function computeMonthlyHistory(
       const bucket = buckets.get(effMonth);
       if (!bucket) continue;
 
+      const cur = row.currency ?? 'ARS';
       if (row.type === 'income') {
-        bucket.income += row.total;
+        if (cur === 'ARS') bucket.income += row.total;
       } else if (row.type === 'expense') {
         if (basis === 'cash' && cardAccountIds.has(row.account_id)) continue;
-        bucket.expense += row.total;
+        if (cur === 'ARS') bucket.expenseArs += row.total;
+        else if (cur === 'USD') bucket.directUsdExpense += row.total;
+        else if (cur === 'BRL') bucket.directBrlExpense += row.total;
+      } else if (row.type === 'investment') {
+        if (cur === 'ARS') bucket.investmentArs += row.total;
+        else if (cur === 'USD') bucket.investmentUsd += row.total;
+        else if (cur === 'BRL') bucket.investmentBrl += row.total;
+      } else if (row.type === 'transfer') {
+        const toId = row.to_account_id ?? null;
+        const toTotal = Number(row.to_total ?? 0);
+        if (
+          toId &&
+          !cardAccountIds.has(row.account_id) &&
+          !cardAccountIds.has(toId) &&
+          toTotal > 0
+        ) {
+          const dstAcc = accountMap.get(toId);
+          if (cur === 'ARS' && dstAcc?.currency === 'USD') {
+            bucket.arsToUsdCost += row.total;
+            bucket.usdBoughtQty += toTotal;
+          } else if (cur === 'USD' && dstAcc?.currency === 'ARS') {
+            bucket.usdSoldQty += row.total;
+          }
+        }
       }
     }
   } else {
     for (const tx of transactions) {
-      if (tx.currency !== 'ARS') continue;
-      if (tx.type !== 'income' && tx.type !== 'expense') continue;
+      if (
+        tx.type !== 'income' &&
+        tx.type !== 'expense' &&
+        tx.type !== 'investment' &&
+        tx.type !== 'transfer'
+      ) {
+        continue;
+      }
       const effMonth = effectiveTransactionDate(tx).slice(0, 7);
       const bucket = buckets.get(effMonth);
       if (!bucket) continue;
 
       if (tx.type === 'income') {
-        bucket.income += tx.amount;
+        if (tx.currency === 'ARS') bucket.income += tx.amount;
       } else if (tx.type === 'expense') {
         if (basis === 'cash' && cardAccountIds.has(tx.account_id)) continue;
-        bucket.expense += tx.amount;
+        if (tx.currency === 'ARS') bucket.expenseArs += tx.amount;
+        else if (tx.currency === 'USD') bucket.directUsdExpense += tx.amount;
+        else if (tx.currency === 'BRL') bucket.directBrlExpense += tx.amount;
+      } else if (tx.type === 'investment') {
+        if (tx.currency === 'ARS') bucket.investmentArs += tx.amount;
+        else if (tx.currency === 'USD') bucket.investmentUsd += tx.amount;
+        else if (tx.currency === 'BRL') bucket.investmentBrl += tx.amount;
+      } else if (tx.type === 'transfer') {
+        if (
+          tx.to_account_id &&
+          !cardAccountIds.has(tx.account_id) &&
+          !cardAccountIds.has(tx.to_account_id) &&
+          hasPositiveToAmount(tx)
+        ) {
+          const dstAcc = accountMap.get(tx.to_account_id);
+          if (tx.currency === 'ARS' && dstAcc?.currency === 'USD') {
+            bucket.arsToUsdCost += tx.amount;
+            bucket.usdBoughtQty += tx.to_amount!;
+          } else if (tx.currency === 'USD' && dstAcc?.currency === 'ARS') {
+            bucket.usdSoldQty += tx.amount;
+          }
+        }
       }
     }
   }
@@ -1010,42 +1327,118 @@ export function computeMonthlyHistory(
       return cached;
     };
 
-    processCardPaymentAllocations(
-      cardAccountMap,
-      cardTxs,
-      getItems,
-      {
-        onAllocated: ({ effDate, ownItems, scale, cashFactor, cashExtra }) => {
-          const bucket = buckets.get(effDate.slice(0, 7));
-          if (!bucket) return;
+    processCardPaymentAllocations(cardAccountMap, cardTxs, getItems, {
+      onAllocated: ({ tx, effDate, ownItems, scale, cashFactor, cashCountedOwn, cashExtra }) => {
+        const bucket = buckets.get(effDate.slice(0, 7));
+        if (!bucket) return;
+        if (tx.currency === 'ARS') {
           if (scale > 0) {
             for (const item of ownItems) {
               const portion = round2(item.installment_amount * scale * cashFactor);
               if (portion > 0) {
-                bucket.expense += portion;
+                bucket.expenseArs += portion;
               }
             }
           }
           if (cashExtra >= 0.01) {
-            bucket.expense += cashExtra;
+            bucket.expenseArs += cashExtra;
           }
-        },
-        onUnallocated: ({ tx, effDate }) => {
-          const bucket = buckets.get(effDate.slice(0, 7));
-          if (!bucket) return;
-          bucket.expense += tx.amount;
-        },
+        } else if (tx.currency === 'USD' || tx.currency === 'BRL') {
+          const totalForeign = round2(cashCountedOwn + cashExtra);
+          if (tx.currency === 'USD') bucket.cardUsdExpense += totalForeign;
+          else bucket.cardBrlExpense += totalForeign;
+          bucket.foreignCardPayments.push({
+            kind: 'allocated',
+            currency: tx.currency,
+            ownItems,
+            scale,
+            cashFactor,
+            cashExtra,
+          });
+        }
       },
-      new Set(['ARS'])
-    );
+      onUnallocated: ({ tx, effDate }) => {
+        const bucket = buckets.get(effDate.slice(0, 7));
+        if (!bucket) return;
+        if (tx.currency === 'ARS') {
+          bucket.expenseArs += tx.amount;
+        } else if (tx.currency === 'USD') {
+          bucket.cardUsdExpense += tx.amount;
+          bucket.foreignCardPayments.push({
+            kind: 'unallocated',
+            currency: 'USD',
+            amount: tx.amount,
+          });
+        } else if (tx.currency === 'BRL') {
+          bucket.cardBrlExpense += tx.amount;
+          bucket.foreignCardPayments.push({
+            kind: 'unallocated',
+            currency: 'BRL',
+            amount: tx.amount,
+          });
+        }
+      },
+    });
   }
 
   return months.map((m) => {
     const bucket = buckets.get(m)!;
+    const totalUsdExpense = bucket.directUsdExpense + bucket.cardUsdExpense;
+    const { usdSavingsArs, effectiveUsdExpenseRate } = computeUsdSavingsAndEffectiveRate({
+      arsToUsdCost: bucket.arsToUsdCost,
+      usdBoughtQty: bucket.usdBoughtQty,
+      usdSoldQty: bucket.usdSoldQty,
+      usdExpense: totalUsdExpense,
+      refUsdRate,
+    });
+
+    let totalExpense = bucket.expenseArs;
+    if (effectiveUsdExpenseRate !== null && bucket.directUsdExpense > 0) {
+      totalExpense += bucket.directUsdExpense * effectiveUsdExpenseRate;
+    }
+    if (refBrlRate !== null && bucket.directBrlExpense > 0) {
+      totalExpense += bucket.directBrlExpense * refBrlRate;
+    }
+    for (const rec of bucket.foreignCardPayments) {
+      const rate = rec.currency === 'USD' ? effectiveUsdExpenseRate : refBrlRate;
+      if (rate === null) continue;
+      if (rec.kind === 'allocated') {
+        if (rec.scale > 0) {
+          for (const item of rec.ownItems) {
+            const origPortion = round2(item.installment_amount * rec.scale * rec.cashFactor);
+            const portion = round2(origPortion * rate);
+            if (portion > 0) totalExpense += portion;
+          }
+        }
+        if (rec.cashExtra >= 0.01) {
+          totalExpense += round2(rec.cashExtra * rate);
+        }
+      } else {
+        totalExpense += round2(rec.amount * rate);
+      }
+    }
+
+    const incomeRounded = round2(bucket.income);
+    const expenseRounded = round2(totalExpense);
+    const investmentTotal = round2(
+      bucket.investmentArs +
+        (refUsdRate !== null ? bucket.investmentUsd * refUsdRate : 0) +
+        (refBrlRate !== null ? bucket.investmentBrl * refBrlRate : 0)
+    );
+    const saved = round2(investmentTotal + usdSavingsArs);
+    const savingsCapacity = round2(incomeRounded - expenseRounded);
+    const savingsRate =
+      incomeRounded > 0 ? Math.round((savingsCapacity / incomeRounded) * 1000) / 10 : null;
+
     return {
       month: m,
-      income: round2(bucket.income),
-      expense: round2(bucket.expense),
+      income: incomeRounded,
+      expense: expenseRounded,
+      investment: investmentTotal,
+      usd_savings: usdSavingsArs,
+      saved,
+      savings_capacity: savingsCapacity,
+      savings_rate: savingsRate,
     };
   });
 }
@@ -1058,8 +1451,12 @@ export function computeFutureProjection(
   recurringItems: RecurringItem[],
   reservasBalance: number,
   startMonth: string,
-  monthsAhead = 3
+  monthsAhead = 3,
+  fxRates?: FxRatesInput
 ): FutureProjection {
+  const refUsdRate = normalizePositiveFxRate(fxRates?.usd_to_ars);
+  const refBrlRate = normalizePositiveFxRate(fxRates?.brl_to_ars);
+
   const activeRecurringArs = recurringItems.filter(
     (item) => item.active === 1 && item.type === 'expense' && item.currency === 'ARS'
   );
@@ -1071,7 +1468,7 @@ export function computeFutureProjection(
   );
   const installmentTxs = transactions.filter(
     (tx) =>
-      tx.currency === 'ARS' &&
+      isSupportedCurrency(tx.currency) &&
       (tx.type === 'expense' || tx.type === 'third_party') &&
       tx.installments_total !== null &&
       tx.installments_total >= 2 &&
@@ -1091,6 +1488,7 @@ export function computeFutureProjection(
           transaction_id: tx.id,
           description: tx.description,
           account_id: tx.account_id,
+          currency: tx.currency,
           installment_number: idx + 1,
           installments_total: tx.installments_total!,
           installment_amount: round2(tx.amount / tx.installments_total!),
@@ -1115,18 +1513,41 @@ export function computeFutureProjection(
     const recurringUsdTotal = round2(monthRecurringUsd.reduce((sum, item) => sum + item.amount, 0));
     const recurringBrlTotal = round2(monthRecurringBrl.reduce((sum, item) => sum + item.amount, 0));
 
-    const installmentsTotal = round2(
-      installments.reduce((sum, item) => sum + item.installment_amount, 0)
+    const installmentsArsTotal = round2(
+      installments
+        .filter((item) => item.currency === 'ARS')
+        .reduce((sum, item) => sum + item.installment_amount, 0)
     );
+    const installmentsUsdTotal = round2(
+      installments
+        .filter((item) => item.currency === 'USD')
+        .reduce((sum, item) => sum + item.installment_amount, 0)
+    );
+    const installmentsBrlTotal = round2(
+      installments
+        .filter((item) => item.currency === 'BRL')
+        .reduce((sum, item) => sum + item.installment_amount, 0)
+    );
+
+    const totalUsd = round2(installmentsUsdTotal + recurringUsdTotal);
+    const totalBrl = round2(installmentsBrlTotal + recurringBrlTotal);
+    const fxEstimatedArs = round2(
+      (refUsdRate !== null ? totalUsd * refUsdRate : 0) +
+        (refBrlRate !== null ? totalBrl * refBrlRate : 0)
+    );
+
     months.push({
       month: targetMonth,
       installments,
-      installments_total_amount: installmentsTotal,
-      recurring: monthRecurringArs,
+      installments_total_amount: installmentsArsTotal,
+      installments_usd_total_amount: installmentsUsdTotal,
+      installments_brl_total_amount: installmentsBrlTotal,
+      recurring: [...monthRecurringArs, ...monthRecurringUsd, ...monthRecurringBrl],
       recurring_total_amount: recurringTotal,
       recurring_usd_total_amount: recurringUsdTotal,
       recurring_brl_total_amount: recurringBrlTotal,
-      total_committed: round2(installmentsTotal + recurringTotal),
+      fx_estimated_ars: fxEstimatedArs,
+      total_committed: round2(installmentsArsTotal + recurringTotal + fxEstimatedArs),
     });
   }
 
@@ -1243,11 +1664,15 @@ const SQL_BOOTSTRAP_TX_PREDICATE = `(
 )`;
 
 const SQL_MONTHLY_HISTORY_AGGREGATES = `
-  SELECT type, account_id, substr(occurred_at, 1, 7) AS occ_ym, budget_month, SUM(amount) AS total
+  SELECT type, currency, account_id, to_account_id,
+    substr(occurred_at, 1, 7) AS occ_ym,
+    budget_month,
+    SUM(amount) AS total,
+    SUM(CASE WHEN to_amount IS NOT NULL AND to_amount > 0 THEN to_amount ELSE 0 END) AS to_total
   FROM transactions
-  WHERE currency = 'ARS' AND type IN ('income', 'expense')
+  WHERE type IN ('income', 'expense', 'investment', 'transfer')
     AND ((occurred_at >= ? AND occurred_at <= ?) OR (budget_month >= ? AND budget_month <= ?))
-  GROUP BY type, account_id, occ_ym, budget_month
+  GROUP BY type, currency, account_id, to_account_id, occ_ym, budget_month
 `;
 
 function buildAccountsWithBalancesFromDeltas(
@@ -2781,6 +3206,7 @@ export async function getPeriodSummary(
     basis?: AccountingBasis;
     statementMonth?: string;
     today?: string;
+    fxRates?: FxRatesInput;
   }
 ): Promise<MonthSummary> {
   const snapshot = await loadBootstrapSnapshot(db, {
@@ -2802,6 +3228,7 @@ export async function getPeriodSummary(
       today: options.today,
       precomputedAccounts: snapshot.accountsWithBalances,
       precomputedThirdParty: snapshot.thirdParty,
+      fxRates: options.fxRates,
     }
   );
 }
@@ -2810,15 +3237,16 @@ export async function getMonthSummary(
   db: D1Database,
   month: string,
   basis: AccountingBasis = 'cash',
-  today?: string
+  today?: string,
+  fxRates?: FxRatesInput
 ): Promise<MonthSummary> {
   const { start, end } = getMonthDateRange(month);
-  return getPeriodSummary(db, { from: start, to: end, basis, statementMonth: month, today });
+  return getPeriodSummary(db, { from: start, to: end, basis, statementMonth: month, today, fxRates });
 }
 
 export async function getMonthlyHistory(
   db: D1Database,
-  options: { from: string; to: string; basis?: AccountingBasis }
+  options: { from: string; to: string; basis?: AccountingBasis; fxRates?: FxRatesInput }
 ): Promise<MonthlyHistoryPoint[]> {
   const basis = options.basis ?? 'cash';
   const months = resolveHistoryMonths(options.from, options.to);
@@ -3030,16 +3458,16 @@ export async function getFutureProjection(
   db: D1Database,
   startMonth: string,
   monthsAhead = 3,
-  currency = 'ARS'
+  currency = 'ARS',
+  fxRates?: FxRatesInput
 ): Promise<FutureProjection> {
   const [txRes, recurring, accounts] = await Promise.all([
     db
       .prepare(
         `SELECT id, type, amount, currency, account_id, description, installments_total, first_installment_month, third_party_name
          FROM transactions
-         WHERE installments_total IS NOT NULL AND installments_total >= 2 AND currency = ?`
+         WHERE installments_total IS NOT NULL AND installments_total >= 2`
       )
-      .bind(currency)
       .all<
         Pick<
           Transaction,
@@ -3059,5 +3487,12 @@ export async function getFutureProjection(
   ]);
 
   const reservas = computeSavingsBalance(accounts, currency);
-  return computeFutureProjection(txRes.results ?? [], recurring, reservas, startMonth, monthsAhead);
+  return computeFutureProjection(
+    txRes.results ?? [],
+    recurring,
+    reservas,
+    startMonth,
+    monthsAhead,
+    fxRates
+  );
 }

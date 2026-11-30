@@ -11,7 +11,9 @@ import {
   buildHeadlineStatusView,
   buildProjectionMonthMeta,
   buildProjectionTitle,
+  buildSavingsSubtitle,
   buildSummarySubtitles,
+  formatFxEquivalent,
 } from '../web/src/utils/dashboardViewModel';
 import { addMonths, defaultCardStatementMonth } from '../web/src/utils/cardDates';
 import {
@@ -637,5 +639,100 @@ describe('buildHeadlineStatusView — non-ARS workspaces', () => {
       cardDebtSubtitle: 'Saldo acumulado en tarjetas',
       netWorthSubtitle: 'Liquidez menos deuda en tarjetas',
     });
+  });
+});
+
+describe('FX view-model subtitles and savingsOnly filter', () => {
+  it('formats FX-consolidated summary subtitles, savings subtitles, projection meta, and equivalents', () => {
+    expect(
+      buildSummarySubtitles({
+        usd_expense: 10,
+        brl_expense: 0,
+        expense_fx_ars: 12500,
+        card_purchases_usd: 6.69,
+        card_purchases_brl: 0,
+        card_purchases_fx_ars: 8362.5,
+      })
+    ).toEqual({
+      expenseSubtitle: 'Incl. US$ 10 (≈ $ 12.500)',
+      cardPurchasesSubtitle: 'Incl. US$ 6,69 (≈ $ 8.362,50) · No resta liquidez',
+    });
+
+    expect(buildSavingsSubtitle({ investment: 100000, usd_savings: 250000 })).toBe(
+      'Inv. $ 100.000 · USD $ 250.000'
+    );
+    expect(buildSavingsSubtitle({ investment: 0, usd_savings: 250000 })).toBe(
+      'Compra neta de USD'
+    );
+    expect(buildSavingsSubtitle({ investment: 100000, usd_savings: 0 })).toBe(
+      'Inversiones · excluido de consumo'
+    );
+    expect(buildSavingsSubtitle({ investment: 0, usd_savings: 0 })).toBe(
+      'Inversiones y compra USD'
+    );
+
+    expect(
+      buildProjectionMonthMeta({
+        installments_total_amount: 22605.16,
+        installments_usd_total_amount: 10,
+        installments_brl_total_amount: 0,
+        recurring_total_amount: 0,
+        recurring_usd_total_amount: 5,
+        recurring_brl_total_amount: 0,
+        fx_estimated_ars: 18750,
+      })
+    ).toBe('Cuotas: $ 22.605,16 · Fijos: $ 0 · Incl. US$ 15 (≈ $ 18.750)');
+
+    expect(formatFxEquivalent(5, 'USD', { usd_to_ars: 1250, brl_to_ars: 210 })).toBe('≈ $ 6.250');
+    expect(formatFxEquivalent(10, 'BRL', { usd_to_ars: 1250, brl_to_ars: 210 })).toBe('≈ $ 2.100');
+    expect(formatFxEquivalent(100, 'ARS', { usd_to_ars: 1250, brl_to_ars: 210 })).toBeNull();
+  });
+
+  it('filters savingsOnly to investments and ARS->non-card USD transfers, excluding Reservas and card payments', () => {
+    const accountCurrencyMap = new Map<string, string>([
+      ['wallet_ars', 'ARS'],
+      ['reservas_ars', 'ARS'],
+      ['savings_usd', 'USD'],
+      ['card_usd', 'USD'],
+    ]);
+    const cardAccountIds = new Set(['card_usd']);
+
+    const txs: Transaction[] = [
+      makeTransaction({ id: 'inv_1', type: 'investment', amount: 100000, account_id: 'wallet_ars' }),
+      makeTransaction({
+        id: 'buy_usd',
+        type: 'transfer',
+        amount: 250000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'savings_usd',
+        to_amount: 200,
+      }),
+      makeTransaction({
+        id: 'to_reservas',
+        type: 'transfer',
+        amount: 150000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'reservas_ars',
+      }),
+      makeTransaction({
+        id: 'pay_card_usd',
+        type: 'transfer',
+        amount: 10000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'card_usd',
+        to_amount: 8,
+      }),
+    ];
+
+    const matched = filterTransactions(txs, {
+      ...makeFilterOptions(),
+      cardAccountIds,
+      accountCurrencyMap,
+      savingsOnly: true,
+    });
+    expect(matched.map((t) => t.id)).toEqual(['inv_1', 'buy_usd']);
   });
 });

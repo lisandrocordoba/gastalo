@@ -59,6 +59,8 @@ interface Props {
   onSelectTag: (tagId: string) => void;
   cardPurchasesOnly: boolean;
   onToggleCardPurchasesOnly: (next: boolean) => void;
+  savingsOnly?: boolean;
+  onToggleSavingsOnly?: (next: boolean) => void;
   search: string;
   onSearchChange: (next: string) => void;
   typeFilter: string;
@@ -158,6 +160,8 @@ export function TransactionList({
   onSelectTag,
   cardPurchasesOnly,
   onToggleCardPurchasesOnly,
+  savingsOnly = false,
+  onToggleSavingsOnly,
   search,
   onSearchChange,
   typeFilter,
@@ -181,6 +185,10 @@ export function TransactionList({
   const [deleteError, setDeleteError] = useState('');
 
   const accMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
+  const accountCurrencyMap = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.currency])),
+    [accounts]
+  );
   const cardAccountIds = useMemo(
     () => new Set(accounts.filter((a) => a.type === 'credit_card').map((a) => a.id)),
     [accounts]
@@ -205,6 +213,7 @@ export function TransactionList({
       typeFilter ||
       selectedTag ||
       cardPurchasesOnly ||
+      savingsOnly ||
       sortBy !== 'date_desc'
   );
 
@@ -215,13 +224,16 @@ export function TransactionList({
     onTypeFilterChange('');
     onSelectTag('');
     onToggleCardPurchasesOnly(false);
+    onToggleSavingsOnly?.(false);
     onSortByChange('date_desc');
   };
 
   const filtered = useMemo(() => {
     const base = filterTransactions(transactions, {
       cardAccountIds,
+      accountCurrencyMap,
       cardPurchasesOnly,
+      savingsOnly,
       selectedAccount,
       selectedCategory,
       typeFilter,
@@ -232,7 +244,9 @@ export function TransactionList({
   }, [
     transactions,
     cardPurchasesOnly,
+    savingsOnly,
     cardAccountIds,
+    accountCurrencyMap,
     selectedAccount,
     selectedCategory,
     typeFilter,
@@ -245,6 +259,7 @@ export function TransactionList({
     () =>
       filterPaidStatementItems(paidStatementItems, {
         cardPurchasesOnly,
+        savingsOnly,
         selectedAccount,
         selectedCategory,
         typeFilter,
@@ -254,6 +269,7 @@ export function TransactionList({
     [
       paidStatementItems,
       cardPurchasesOnly,
+      savingsOnly,
       selectedAccount,
       selectedCategory,
       typeFilter,
@@ -311,6 +327,17 @@ export function TransactionList({
               >
                 <CreditCard className="h-3.5 w-3.5" aria-hidden="true" />
                 Solo compras con TC
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {savingsOnly && (
+              <button
+                type="button"
+                onClick={() => onToggleSavingsOnly?.(false)}
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-full border border-[var(--filter-border)] bg-[var(--filter-surface)] px-2.5 py-0.5 text-xs font-medium text-[var(--filter-ink)] hover:bg-sky-400/20"
+              >
+                <TrendingUp className="h-3.5 w-3.5" aria-hidden="true" />
+                Ahorro / Inversión
                 <X className="h-3.5 w-3.5" />
               </button>
             )}
@@ -867,9 +894,18 @@ export function TransactionList({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <span className="text-sm font-semibold text-[#f3f5f8] tabular-nums">
-                            {formatMoney(item.prorated_amount, item.currency)}
-                          </span>
+                          <div className="text-right tabular-nums">
+                            <span className="text-sm font-semibold text-[#f3f5f8]">
+                              {formatMoney(item.prorated_amount, item.currency)}
+                            </span>
+                            {item.original_currency &&
+                              item.original_amount &&
+                              item.original_currency !== item.currency && (
+                                <p className="text-[11px] text-[#8b95a7]">
+                                  {formatMoney(item.original_amount, item.original_currency)}
+                                </p>
+                              )}
+                          </div>
                           {sourceTx && (
                             <button
                               type="button"

@@ -1,12 +1,33 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, MessageSquareText, Pause, Pencil, Play, Plus, Star, Trash2 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Coins,
+  MessageSquareText,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Star,
+  Trash2,
+} from 'lucide-react';
 import { formatMoney } from '../api';
-import type { AccountType, AccountWithBalance, Category, RecurringItem, Tag } from '../types';
+import type {
+  AccountType,
+  AccountWithBalance,
+  Category,
+  FxQuoteSource,
+  FxSettingsPatch,
+  FxSnapshot,
+  RecurringItem,
+  Tag,
+} from '../types';
 import { formatMonthEs } from '../utils/format';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Modal } from './Modal';
 
-export type SettingsTab = 'accounts' | 'categories' | 'tags' | 'recurring';
+export type SettingsTab = 'accounts' | 'categories' | 'tags' | 'recurring' | 'fx';
 
 interface Props {
   open: boolean;
@@ -16,6 +37,7 @@ interface Props {
   categories: Category[];
   tags: Tag[];
   recurringItems: RecurringItem[];
+  fx?: FxSnapshot | null;
   onClose: () => void;
   onCreateAccount: (defaultType: AccountType) => void;
   onEditAccount: (acc: AccountWithBalance) => void;
@@ -37,6 +59,7 @@ interface Props {
   onEditRecurring: (item: RecurringItem) => void;
   onToggleRecurring: (id: string, active: number) => Promise<void>;
   onDeleteRecurring: (id: string) => Promise<void>;
+  onUpdateFxSettings?: (patch: FxSettingsPatch) => Promise<void>;
   onOpenHelp?: () => void;
 }
 
@@ -65,6 +88,30 @@ type PendingConfirm =
   | { kind: 'recurring'; item: RecurringItem }
   | null;
 
+const FX_OPTIONS: readonly {
+  id: FxQuoteSource;
+  label: string;
+  hint: string;
+}[] = [
+  { id: 'mep', label: 'Dólar MEP', hint: 'Recomendado para pagar tarjeta o ahorrar' },
+  { id: 'oficial', label: 'Dólar Oficial', hint: 'Cotización bancaria oficial (venta)' },
+  { id: 'tarjeta', label: 'Dólar Tarjeta', hint: 'Oficial + impuestos de consumos en pesos' },
+  { id: 'blue', label: 'Dólar Blue', hint: 'Cotización paralela (venta)' },
+  { id: 'manual', label: 'Manual', hint: 'Usá tu propio tipo de cambio fijo' },
+];
+
+function formatFxTimestamp(iso: string | null | undefined): string {
+  if (!iso) return 'Sin datos automáticos todavía';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Sin datos automáticos todavía';
+  return d.toLocaleString('es-AR', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function SettingsModal({
   open,
   initialTab = 'accounts',
@@ -73,6 +120,7 @@ export function SettingsModal({
   categories,
   tags,
   recurringItems,
+  fx,
   onClose,
   onCreateAccount,
   onEditAccount,
@@ -86,11 +134,13 @@ export function SettingsModal({
   onEditRecurring,
   onToggleRecurring,
   onDeleteRecurring,
+  onUpdateFxSettings,
   onOpenHelp,
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [refreshingFx, setRefreshingFx] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
   const [deleteError, setDeleteError] = useState('');
   const [botHelpOpen, setBotHelpOpen] = useState(false);
@@ -104,6 +154,15 @@ export function SettingsModal({
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
   const [tagName, setTagName] = useState('');
   const [tagColor, setTagColor] = useState('#0EA5E9');
+
+  const [fxSource, setFxSource] = useState<FxQuoteSource>(fx?.usd_source ?? 'mep');
+  const [fxUsdManual, setFxUsdManual] = useState(
+    fx?.usd_manual_rate ? String(fx.usd_manual_rate) : ''
+  );
+  const [fxBrlManual, setFxBrlManual] = useState(
+    fx?.brl_manual_rate ? String(fx.brl_manual_rate) : ''
+  );
+
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const catNameInputRef = useRef<HTMLInputElement>(null);
   const tagNameInputRef = useRef<HTMLInputElement>(null);
@@ -113,14 +172,16 @@ export function SettingsModal({
     categories: null,
     tags: null,
     recurring: null,
+    fx: null,
   });
   const baseId = useId();
 
   const SETTINGS_TABS: readonly { id: SettingsTab; label: string }[] = [
-    { id: 'accounts', label: `Cuentas y TC (${accounts.length})` },
+    { id: 'accounts', label: `Cuentas (${accounts.length})` },
     { id: 'categories', label: `Categorías (${categories.length})` },
     { id: 'tags', label: `Etiquetas (${tags.length})` },
-    { id: 'recurring', label: `Fijos / Suscr. (${recurringItems.length})` },
+    { id: 'recurring', label: `Fijos (${recurringItems.length})` },
+    { id: 'fx', label: 'Cotización' },
   ];
 
   const resetCatForm = () => {
@@ -142,14 +203,26 @@ export function SettingsModal({
     setTab(initialTab);
     setError('');
     setSaving(false);
+    setRefreshingFx(false);
     setPendingConfirm(null);
     setConfirmDiscard(false);
     resetCatForm();
     resetTagForm();
-  }, [open, initialTab]);
+    setFxSource(fx?.usd_source ?? 'mep');
+    setFxUsdManual(fx?.usd_manual_rate ? String(fx.usd_manual_rate) : '');
+    setFxBrlManual(fx?.brl_manual_rate ? String(fx.brl_manual_rate) : '');
+  }, [open, initialTab, fx?.usd_source, fx?.usd_manual_rate, fx?.brl_manual_rate]);
+
+  const initialFxSource = fx?.usd_source ?? 'mep';
+  const initialFxUsdManual = fx?.usd_manual_rate ? String(fx.usd_manual_rate) : '';
+  const initialFxBrlManual = fx?.brl_manual_rate ? String(fx.brl_manual_rate) : '';
+  const isFxDirty =
+    fxSource !== initialFxSource ||
+    fxUsdManual.trim() !== initialFxUsdManual ||
+    fxBrlManual.trim() !== initialFxBrlManual;
 
   const isInlineDirty = Boolean(
-    editingCatId || catName.trim() !== '' || editingTagId || tagName.trim() !== ''
+    editingCatId || catName.trim() !== '' || editingTagId || tagName.trim() !== '' || isFxDirty
   );
 
   const requestClose = () => {
@@ -234,6 +307,59 @@ export function SettingsModal({
     }
   };
 
+  const handleFxSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateFxSettings) return;
+
+    const parseOptionalRate = (raw: string, label: string): number | null | 'invalid' => {
+      const clean = raw.trim().replace(',', '.');
+      if (!clean) return null;
+      const num = Number(clean);
+      if (!Number.isFinite(num) || num <= 0) {
+        setError(`Ingresá un valor numérico mayor a 0 para ${label}.`);
+        return 'invalid';
+      }
+      return num;
+    };
+
+    const parsedUsd = parseOptionalRate(fxUsdManual, 'USD manual');
+    if (parsedUsd === 'invalid') return;
+    const parsedBrl = parseOptionalRate(fxBrlManual, 'BRL manual');
+    if (parsedBrl === 'invalid') return;
+
+    if (fxSource === 'manual' && parsedUsd === null) {
+      setError('Ingresá una cotización manual para USD antes de guardar en modo Manual.');
+      return;
+    }
+
+    setSaving(true);
+    setError('');
+    try {
+      await onUpdateFxSettings({
+        usd_source: fxSource,
+        usd_manual_rate: parsedUsd,
+        brl_manual_rate: parsedBrl,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo guardar la cotización');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRefreshFx = async () => {
+    if (!onUpdateFxSettings || refreshingFx || saving) return;
+    setRefreshingFx(true);
+    setError('');
+    try {
+      await onUpdateFxSettings({ refresh: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudieron actualizar las cotizaciones');
+    } finally {
+      setRefreshingFx(false);
+    }
+  };
+
   const executeConfirmedDelete = async () => {
     if (!pendingConfirm || saving) return;
     setSaving(true);
@@ -269,7 +395,7 @@ export function SettingsModal({
           <div
             role="tablist"
             aria-label="Secciones de configuración"
-            className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-canvas)] p-1 text-xs font-medium sm:grid-cols-4"
+            className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-canvas)] p-1 text-xs font-medium sm:grid-cols-5"
           >
             {SETTINGS_TABS.map((t, idx) => (
               <button
@@ -766,6 +892,178 @@ export function SettingsModal({
                   })}
                 </div>
               )}
+            </div>
+          )}
+
+          {tab === 'fx' && (
+            <div
+              id={`${baseId}-panel-fx`}
+              role="tabpanel"
+              aria-labelledby={`${baseId}-tab-fx`}
+              className="space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[var(--bg-canvas)] p-3.5">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Coins className="h-4 w-4 text-[var(--positive)]" aria-hidden="true" />
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      Cotización activa
+                    </span>
+                    <span className="rounded-md border border-white/12 bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      {fx?.source_label ?? 'MEP'}
+                    </span>
+                    {fx?.is_stale && (
+                      <span className="rounded-md border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning)]">
+                        Caché
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1.5 text-base font-bold text-[var(--text-primary)] tabular-nums">
+                    {fx?.usd_to_ars
+                      ? `1 USD = ${formatMoney(fx.usd_to_ars, 'ARS')}`
+                      : 'Sin cotización USD'}
+                    {fx?.brl_to_ars ? (
+                      <span className="ml-3 text-xs font-medium text-[var(--text-secondary)]">
+                        1 BRL = {formatMoney(fx.brl_to_ars, 'ARS')}
+                      </span>
+                    ) : null}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    DolarAPI · {formatFxTimestamp(fx?.fetched_at)}
+                  </p>
+                </div>
+
+                {onUpdateFxSettings && (
+                  <button
+                    type="button"
+                    disabled={refreshingFx || saving}
+                    onClick={() => void handleRefreshFx()}
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-white/12 bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-white/25 hover:bg-[var(--bg-surface-elevated)] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingFx ? 'animate-spin text-[var(--filter-ink)]' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {refreshingFx ? 'Actualizando...' : 'Actualizar ahora'}
+                  </button>
+                )}
+              </div>
+
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                Esta cotización se usa para estimar en ARS tus gastos en USD/BRL, compras con TC y la
+                proyección futura. Los saldos reales por cuenta y los pagos hechos directamente en
+                pesos no se alteran.
+              </p>
+
+              <form onSubmit={handleFxSubmit} className="space-y-4">
+                <fieldset className="space-y-2">
+                  <legend className="text-xs font-medium text-[var(--text-secondary)]">
+                    Referencia para USD
+                  </legend>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {FX_OPTIONS.map((opt) => {
+                      const selected = fxSource === opt.id;
+                      const liveRate =
+                        opt.id !== 'manual' ? fx?.available_usd_rates?.[opt.id]?.venta : null;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            setFxSource(opt.id);
+                            setError('');
+                          }}
+                          className={`flex items-start justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition ${
+                            selected
+                              ? 'border-[var(--filter-border)] bg-[var(--filter-surface)]'
+                              : 'border-white/10 bg-[var(--bg-canvas)] hover:border-white/20 hover:bg-white/[0.03]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p
+                              className={`text-xs font-semibold ${
+                                selected ? 'text-[var(--filter-ink)]' : 'text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {opt.label}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{opt.hint}</p>
+                          </div>
+                          {liveRate ? (
+                            <span className="shrink-0 text-xs font-bold text-[var(--text-primary)] tabular-nums">
+                              {formatMoney(liveRate, 'ARS')}
+                            </span>
+                          ) : opt.id === 'manual' && fx?.usd_manual_rate ? (
+                            <span className="shrink-0 text-xs font-bold text-[var(--text-primary)] tabular-nums">
+                              {formatMoney(fx.usd_manual_rate, 'ARS')}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor={`${baseId}-fx-usd-manual`}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      Cotización USD manual {fxSource === 'manual' ? '(obligatoria)' : '(opcional)'}
+                    </label>
+                    <input
+                      id={`${baseId}-fx-usd-manual`}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={fxUsdManual}
+                      onChange={(e) => setFxUsdManual(e.target.value)}
+                      placeholder={
+                        fx?.available_usd_rates?.mep?.venta
+                          ? `Ej. ${fx.available_usd_rates.mep.venta}`
+                          : 'Ej. 1250'
+                      }
+                      className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] tabular-nums focus:border-[var(--filter-accent)]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor={`${baseId}-fx-brl-manual`}
+                      className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      Cotización BRL manual (opcional)
+                    </label>
+                    <input
+                      id={`${baseId}-fx-brl-manual`}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={fxBrlManual}
+                      onChange={(e) => setFxBrlManual(e.target.value)}
+                      placeholder={
+                        fx?.available_brl_rate?.venta
+                          ? `Automática: ${formatMoney(fx.available_brl_rate.venta, 'ARS')}`
+                          : 'Vacío = automática'
+                      }
+                      className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] tabular-nums focus:border-[var(--filter-accent)]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="submit"
+                    disabled={saving || !isFxDirty}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[var(--action-bg)] px-4 py-2 text-xs font-semibold text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {saving ? 'Guardando...' : 'Guardar cotización'}
+                  </button>
+                </div>
+              </form>
             </div>
           )}
 

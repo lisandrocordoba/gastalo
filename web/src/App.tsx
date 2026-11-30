@@ -42,6 +42,7 @@ import {
   UnauthorizedError,
   updateAccount,
   updateCategory,
+  updateFxSettings,
   updateRecurringItem,
   updateTag,
   updateTransaction,
@@ -76,6 +77,7 @@ import type {
   RecurringItem,
   Transaction,
 } from './types';
+import { formatFxEquivalent } from './utils/dashboardViewModel';
 import { formatMonthEs, formatShortDateEs } from './utils/format';
 import {
   filterPaidStatementItems,
@@ -180,6 +182,7 @@ export function App() {
   const [selectedCategory, setSelectedCategory] = useState('');
   const [selectedTag, setSelectedTag] = useState('');
   const [cardPurchasesOnly, setCardPurchasesOnly] = useState(false);
+  const [savingsOnly, setSavingsOnly] = useState(false);
 
   const [txSearch, setTxSearch] = useState('');
   const [txTypeFilter, setTxTypeFilter] = useState('');
@@ -477,26 +480,42 @@ export function App() {
   const handleToggleCardPurchasesOnly = (next: boolean) => {
     setCardPurchasesOnly(next);
     if (next) {
+      setSavingsOnly(false);
       setSelectedAccount('');
+      setTxTypeFilter('');
+    }
+  };
+
+  const handleToggleSavingsOnly = (next: boolean) => {
+    setSavingsOnly(next);
+    if (next) {
+      setCardPurchasesOnly(false);
       setTxTypeFilter('');
     }
   };
 
   const activeSummaryFlowFilter: SummaryFlowFilter | '' = cardPurchasesOnly
     ? 'card_purchases'
-    : txTypeFilter === 'income' || txTypeFilter === 'expense' || txTypeFilter === 'investment'
-      ? txTypeFilter
-      : '';
+    : savingsOnly
+      ? 'savings'
+      : txTypeFilter === 'income' || txTypeFilter === 'expense'
+        ? txTypeFilter
+        : '';
 
   const handleToggleSummaryFlowFilter = (filter: SummaryFlowFilter) => {
     if (filter === 'card_purchases') {
       handleToggleCardPurchasesOnly(!cardPurchasesOnly);
       return;
     }
+    if (filter === 'savings') {
+      handleToggleSavingsOnly(!savingsOnly);
+      return;
+    }
     const next = txTypeFilter === filter ? '' : filter;
     setTxTypeFilter(next);
     if (next) {
       setCardPurchasesOnly(false);
+      setSavingsOnly(false);
     }
   };
 
@@ -505,6 +524,7 @@ export function App() {
     setSelectedCategory('');
     setSelectedTag('');
     setCardPurchasesOnly(false);
+    setSavingsOnly(false);
     setTxTypeFilter('');
     setTxSearch('');
   };
@@ -550,12 +570,18 @@ export function App() {
     () => new Set((data?.accounts ?? []).filter((a) => a.type === 'credit_card').map((a) => a.id)),
     [data]
   );
+  const accountCurrencyMap = useMemo(
+    () => new Map((data?.accounts ?? []).map((a) => [a.id, a.currency])),
+    [data]
+  );
 
   const navMovimientosCount = useMemo(() => {
     if (!data) return 0;
     const txCount = filterTransactions(data.transactions, {
       cardAccountIds,
+      accountCurrencyMap,
       cardPurchasesOnly,
+      savingsOnly,
       selectedAccount,
       selectedCategory,
       typeFilter: txTypeFilter,
@@ -564,6 +590,7 @@ export function App() {
     }).length;
     const paidCount = filterPaidStatementItems(data.summary.paid_statement_items ?? [], {
       cardPurchasesOnly,
+      savingsOnly,
       selectedAccount,
       selectedCategory,
       typeFilter: txTypeFilter,
@@ -574,7 +601,9 @@ export function App() {
   }, [
     data,
     cardAccountIds,
+    accountCurrencyMap,
     cardPurchasesOnly,
+    savingsOnly,
     selectedAccount,
     selectedCategory,
     txTypeFilter,
@@ -606,6 +635,7 @@ export function App() {
     if (!data) return [];
     const labels: string[] = [];
     if (cardPurchasesOnly) labels.push('Solo compras con TC');
+    if (savingsOnly) labels.push('Ahorro / Inversión');
     if (txTypeFilter) {
       labels.push(TYPE_FILTER_LABELS[txTypeFilter] ?? txTypeFilter);
     }
@@ -625,7 +655,16 @@ export function App() {
       labels.push(`“${txSearch.trim()}”`);
     }
     return labels;
-  }, [data, cardPurchasesOnly, txTypeFilter, selectedAccount, selectedCategory, selectedTag, txSearch]);
+  }, [
+    data,
+    cardPurchasesOnly,
+    savingsOnly,
+    txTypeFilter,
+    selectedAccount,
+    selectedCategory,
+    selectedTag,
+    txSearch,
+  ]);
 
   if (needsAuth) {
     return (
@@ -702,6 +741,7 @@ export function App() {
       selectedCategory ||
       selectedTag ||
       cardPurchasesOnly ||
+      savingsOnly ||
       txSearch.trim() ||
       txTypeFilter
   );
@@ -1045,8 +1085,10 @@ export function App() {
                 <SummaryCards
                   summary={data.summary}
                   periodLabel={dateRange.label}
+                  fx={data.fx}
                   activeFlowFilter={activeSummaryFlowFilter}
                   onToggleFlowFilter={handleToggleSummaryFlowFilter}
+                  onOpenFxSettings={() => openSettingsModal('fx')}
                 />
 
                 <AccountsGrid
@@ -1226,6 +1268,8 @@ export function App() {
                 onSelectTag={setSelectedTag}
                 cardPurchasesOnly={cardPurchasesOnly}
                 onToggleCardPurchasesOnly={handleToggleCardPurchasesOnly}
+                savingsOnly={savingsOnly}
+                onToggleSavingsOnly={handleToggleSavingsOnly}
                 search={txSearch}
                 onSearchChange={setTxSearch}
                 typeFilter={txTypeFilter}
@@ -1281,6 +1325,9 @@ export function App() {
                     data={data.summary.by_category}
                     selectedCategory={selectedCategory}
                     onSelectCategory={setSelectedCategory}
+                    fx={data.fx}
+                    expenseFxArs={data.summary.expense_fx_ars ?? 0}
+                    onOpenFxSettings={() => openSettingsModal('fx')}
                   />
                   <MonthlyChart data={data.monthlyHistory} onSelectMonth={selectMonthFromChart} />
                 </div>
@@ -1308,9 +1355,11 @@ export function App() {
                   projection={data.projection}
                   recurringItems={data.recurringItems}
                   accounts={data.accounts}
+                  fx={data.fx}
                   showFooterActions={false}
                   onAddRecurring={() => openCreateRecurringModal()}
                   onManageRecurring={() => openSettingsModal('recurring')}
+                  onOpenFxSettings={() => openSettingsModal('fx')}
                 />
 
                 <div className="rounded-2xl border border-white/10 bg-[var(--bg-surface)] p-4">
@@ -1342,6 +1391,10 @@ export function App() {
                     <div className="mt-3 divide-y divide-white/8">
                       {data.recurringItems.map((item) => {
                         const acc = accById.get(item.account_id);
+                        const arsEq =
+                          item.currency !== 'ARS'
+                            ? formatFxEquivalent(item.amount, item.currency, data.fx)
+                            : null;
                         return (
                           <div
                             key={item.id}
@@ -1363,8 +1416,13 @@ export function App() {
                               </p>
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
-                              <span className="mr-1 font-semibold text-[var(--text-primary)] tabular-nums">
-                                {formatMoney(item.amount, item.currency)}
+                              <span className="mr-1 text-right tabular-nums">
+                                <span className="font-semibold text-[var(--text-primary)]">
+                                  {formatMoney(item.amount, item.currency)}
+                                </span>
+                                {arsEq && (
+                                  <span className="ml-1.5 text-[var(--text-muted)]">({arsEq})</span>
+                                )}
                               </span>
                               <button
                                 type="button"
@@ -1681,6 +1739,7 @@ export function App() {
           categories={data.categories}
           tags={data.tags}
           recurringItems={data.recurringItems}
+          fx={data.fx}
           onClose={() => setSettingsOpen(false)}
           onCreateAccount={(accType) => {
             setSettingsOpen(false);
@@ -1785,6 +1844,21 @@ export function App() {
                 showToast('Gasto fijo eliminado');
               },
               'No se pudo eliminar el gasto fijo',
+              { rethrow: true }
+            )
+          }
+          onUpdateFxSettings={(patch) =>
+            runAction(
+              async () => {
+                await updateFxSettings(patch);
+                await loadData(dateRange, statementMonth);
+                showToast(
+                  patch.refresh && patch.usd_source === undefined
+                    ? 'Cotizaciones actualizadas'
+                    : 'Cotización guardada'
+                );
+              },
+              'No se pudo actualizar la cotización',
               { rethrow: true }
             )
           }

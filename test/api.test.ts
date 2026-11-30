@@ -10,11 +10,13 @@ import {
   loadAllDataSnapshot,
 } from '../src/db';
 import app from '../src/index';
+import { fxSnapshotToRates, resolveFxSnapshot } from '../src/fx';
 import type {
   AccountWithBalance,
   CardStatement,
   Env,
   FutureProjection,
+  FxSnapshot,
   MonthSummary,
   MonthlyHistoryPoint,
   OverdueCardAlert,
@@ -1297,6 +1299,218 @@ describe('Backend HTTP/D1 API integration', () => {
         expect(boot.overdueStatements).toEqual(expectedSummary.overdue_card_alerts);
         expect(boot.projection).toEqual(expectedProjection);
       }
+    });
+
+    it('validates /api/settings/fx, persists manual FX, and keeps SQL pushdown parity with FX & savings', async () => {
+      const initialFx = await apiJson<{ fx: FxSnapshot }>(env, '/api/settings/fx');
+      expect(initialFx.status).toBe(200);
+      expect(initialFx.data.fx.usd_source).toBe('mep');
+
+      // Rejects invalid source and manual source without rate
+      const badSource = await apiJson(env, '/api/settings/fx', {
+        method: 'PUT',
+        body: JSON.stringify({ usd_source: 'crypto' }),
+      });
+      expect(badSource.status).toBe(400);
+
+      const missingManualRate = await apiJson(env, '/api/settings/fx', {
+        method: 'PUT',
+        body: JSON.stringify({ usd_source: 'manual', usd_manual_rate: null }),
+      });
+      expect(missingManualRate.status).toBe(400);
+
+      const negBrl = await apiJson(env, '/api/settings/fx', {
+        method: 'PUT',
+        body: JSON.stringify({ brl_manual_rate: -10 }),
+      });
+      expect(negBrl.status).toBe(400);
+
+      // Save manual USD + BRL rates
+      const savedFx = await apiJson<{ fx: FxSnapshot }>(env, '/api/settings/fx', {
+        method: 'PUT',
+        body: JSON.stringify({
+          usd_source: 'manual',
+          usd_manual_rate: 1250,
+          brl_manual_rate: 215,
+        }),
+      });
+      expect(savedFx.status).toBe(200);
+      expect(savedFx.data.fx).toMatchObject({
+        usd_source: 'manual',
+        usd_to_ars: 1250,
+        brl_to_ars: 215,
+        is_manual: true,
+        source_label: 'Manual',
+      });
+
+      // Set up accounts: ARS wallet, ARS reservas, USD savings, USD card
+      const wArs = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Billetera', type: 'wallet', currency: 'ARS', initial_balance: 1500000 }),
+        })
+      ).data.account;
+      const rArs = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Reservas', type: 'savings', currency: 'ARS', initial_balance: 10000 }),
+        })
+      ).data.account;
+      const wUsd = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Ahorro USD', type: 'savings', currency: 'USD', initial_balance: 100 }),
+        })
+      ).data.account;
+      const cUsd = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Tarjeta USD', type: 'credit_card', currency: 'USD', closing_day: 27, due_day: 9 }),
+        })
+      ).data.account;
+
+      // Income, investment, ARS->Reservas (NOT savings), ARS->USD purchase (savings), USD card purchase + recurring
+      const txList = [
+        { type: 'income', amount: 1200000, account_id: wArs.id, description: 'Sueldo', occurred_at: '2026-11-01' },
+        { type: 'investment', amount: 100000, account_id: wArs.id, description: 'FCI', occurred_at: '2026-11-02' },
+        { type: 'transfer', amount: 150000, account_id: wArs.id, to_account_id: rArs.id, description: 'A reservas', occurred_at: '2026-11-03' },
+        { type: 'transfer', amount: 260000, account_id: wArs.id, to_account_id: wUsd.id, to_amount: 200, description: 'Compra MEP', occurred_at: '2026-11-04' },
+        { type: 'expense', amount: 20, account_id: cUsd.id, category_id: 'suscripciones', description: 'Cloud Pro', occurred_at: '2026-11-05', statement_month: '2026-12' },
+        { type: 'expense', amount: 10, account_id: wUsd.id, category_id: 'compras', description: 'App USD', occurred_at: '2026-11-06' },
+      ];
+      for (const payload of txList) {
+        const res = await apiJson(env, '/api/transactions', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).toBe(201);
+      }
+
+      await apiJson(env, '/api/recurring', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'AI Pro',
+          amount: 5,
+          account_id: cUsd.id,
+          category_id: 'suscripciones',
+          start_month: '2026-11',
+        }),
+      });
+
+      const bootRes = await apiJson<{
+        today: string;
+        fx: FxSnapshot;
+        summary: MonthSummary;
+        monthlyHistory: MonthlyHistoryPoint[];
+        projection: FutureProjection;
+      }>(env, '/api/bootstrap?from=2026-11-01&to=2026-11-30&basis=cash&statementMonth=2026-11');
+      expect(bootRes.status).toBe(200);
+      const boot = bootRes.data;
+      const fxRates = fxSnapshotToRates(boot.fx);
+      expect(fxRates).toEqual({ usd_to_ars: 1250, brl_to_ars: 215 });
+
+      const full = await loadAllDataSnapshot(db);
+      const expectedSummary = computePeriodMetrics(full.accounts, full.transactions, full.categories, full.tags, {
+        from: '2026-11-01',
+        to: '2026-11-30',
+        basis: 'cash',
+        statementMonth: '2026-11',
+        recurringItems: full.recurringItems,
+        today: boot.today,
+        fxRates,
+      });
+      const expectedHistory = computeMonthlyHistory(full.accounts, full.transactions, {
+        from: '2026-11-01',
+        to: '2026-11-30',
+        basis: 'cash',
+        fxRates,
+      });
+      const expectedReservas = computeSavingsBalance(expectedSummary.accounts, 'ARS');
+      const expectedProjection = computeFutureProjection(
+        full.transactions,
+        full.recurringItems,
+        expectedReservas,
+        addMonths(boot.today.slice(0, 7), 1),
+        3,
+        fxRates
+      );
+
+      expect(boot.summary).toEqual(expectedSummary);
+      expect(boot.monthlyHistory).toEqual(expectedHistory);
+      expect(boot.projection).toEqual(expectedProjection);
+
+      // Verify exact values: bought 200 USD at 1300 ($260k), spent 10 USD -> expense = $13,000, usd_savings = 190 * 1300 = $247,000
+      // investment = $100,000 -> savings_total = $347,000 (ARS->Reservas $150k NOT counted!)
+      // card_purchases = 20 USD * 1250 = $25,000
+      expect(boot.summary.expense).toBe(13000);
+      expect(boot.summary.usd_savings).toBe(247000);
+      expect(boot.summary.savings_total).toBe(347000);
+      expect(boot.summary.card_purchases).toBe(25000);
+      expect(boot.projection.months[0].fx_estimated_ars).toBe(6250);
+      expect(boot.projection.months[0].total_committed).toBe(6250);
+
+      // /api/projection also uses active FX
+      const projRes = await apiJson<FutureProjection & { fx: FxSnapshot }>(
+        env,
+        '/api/projection?startMonth=2026-12&months=2'
+      );
+      expect(projRes.status).toBe(200);
+      expect(projRes.data.months[0].fx_estimated_ars).toBe(6250);
+      expect(projRes.data.fx.usd_to_ars).toBe(1250);
+    });
+
+    it('caches DolarAPI quotes in D1 for 6h and degrades gracefully to stale cache on network outage', async () => {
+      let fetchCalls = 0;
+      const okFetcher = (async (input: RequestInfo | URL) => {
+        fetchCalls++;
+        const url = String(input);
+        if (url.includes('/v1/dolares')) {
+          return new Response(
+            JSON.stringify([
+              { casa: 'oficial', compra: 1050, venta: 1090, fechaActualizacion: '2026-11-30T15:00:00Z' },
+              { casa: 'bolsa', compra: 1180, venta: 1205.5, fechaActualizacion: '2026-11-30T15:00:00Z' },
+              { casa: 'tarjeta', compra: 1365, venta: 1417, fechaActualizacion: '2026-11-30T15:00:00Z' },
+              { casa: 'blue', compra: 1210, venta: 1230, fechaActualizacion: '2026-11-30T15:00:00Z' },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ compra: 195, venta: 212.5, fechaActualizacion: '2026-11-30T15:00:00Z' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const t0 = Date.parse('2026-11-30T16:00:00Z');
+      const snap1 = await resolveFxSnapshot(db, { fetcher: okFetcher, nowMs: t0 });
+      expect(fetchCalls).toBe(2);
+      expect(snap1.usd_source).toBe('mep');
+      expect(snap1.usd_to_ars).toBe(1205.5);
+      expect(snap1.brl_to_ars).toBe(212.5);
+      expect(snap1.source_label).toBe('MEP');
+      expect(snap1.is_stale).toBe(false);
+      expect(snap1.available_usd_rates.tarjeta?.venta).toBe(1417);
+
+      // Within 6h TTL: should hit D1 cache without calling fetcher again
+      const snap2 = await resolveFxSnapshot(db, {
+        fetcher: okFetcher,
+        nowMs: t0 + 2 * 60 * 60 * 1000,
+      });
+      expect(fetchCalls).toBe(2);
+      expect(snap2.usd_to_ars).toBe(1205.5);
+      expect(snap2.is_stale).toBe(false);
+
+      // After 6h TTL with failing network: keeps cached rates and flags is_stale = true
+      const failingFetcher = (async () => {
+        throw new Error('Network down');
+      }) as unknown as typeof fetch;
+      const snap3 = await resolveFxSnapshot(db, {
+        fetcher: failingFetcher,
+        nowMs: t0 + 7 * 60 * 60 * 1000,
+      });
+      expect(snap3.usd_to_ars).toBe(1205.5);
+      expect(snap3.brl_to_ars).toBe(212.5);
+      expect(snap3.is_stale).toBe(true);
     });
   });
 });

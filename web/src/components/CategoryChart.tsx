@@ -1,12 +1,15 @@
 import { useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import { formatMoney } from '../api';
-import type { CategoryBreakdown } from '../types';
+import type { CategoryBreakdown, FxSnapshot } from '../types';
 
 interface Props {
   data: CategoryBreakdown[];
   selectedCategory: string;
   onSelectCategory: (categoryId: string) => void;
+  fx?: FxSnapshot | null;
+  expenseFxArs?: number;
+  onOpenFxSettings?: () => void;
 }
 
 interface CustomTooltipProps {
@@ -38,7 +41,14 @@ function CustomCategoryTooltip({ active, payload }: CustomTooltipProps) {
   );
 }
 
-export function CategoryChart({ data, selectedCategory, onSelectCategory }: Props) {
+export function CategoryChart({
+  data,
+  selectedCategory,
+  onSelectCategory,
+  fx,
+  expenseFxArs = 0,
+  onOpenFxSettings,
+}: Props) {
   const [showAll, setShowAll] = useState(false);
   const totalSpent = data.reduce((sum, item) => sum + item.total, 0);
   const selectedItem = selectedCategory
@@ -53,12 +63,28 @@ export function CategoryChart({ data, selectedCategory, onSelectCategory }: Prop
 
   return (
     <div className="rounded-2xl border border-white/10 bg-[var(--bg-surface)] p-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">Gastos por categoría</h3>
           <span className="rounded-md border border-white/10 bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
             ARS
           </span>
+          {expenseFxArs > 0 &&
+            fx?.usd_to_ars &&
+            (onOpenFxSettings ? (
+              <button
+                type="button"
+                onClick={onOpenFxSettings}
+                title="Incluye gastos en moneda extranjera convertidos con cotización de referencia"
+                className="rounded-md border border-white/10 bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)] tabular-nums transition hover:border-white/25 hover:text-[var(--text-primary)]"
+              >
+                + FX {fx.source_label}
+              </button>
+            ) : (
+              <span className="rounded-md border border-white/10 bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
+                + FX {fx.source_label}
+              </span>
+            ))}
         </div>
         {selectedCategory && (
           <button

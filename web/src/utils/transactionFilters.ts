@@ -4,7 +4,9 @@ export type SortKey = 'date_desc' | 'date_asc' | 'amount_desc' | 'amount_asc';
 
 export interface TransactionFilterOptions {
   cardAccountIds: Set<string>;
+  accountCurrencyMap?: Map<string, string>;
   cardPurchasesOnly: boolean;
+  savingsOnly?: boolean;
   selectedAccount: string;
   selectedCategory: string;
   typeFilter: string;
@@ -34,6 +36,20 @@ export function filterTransactions(
   return transactions.filter((tx) => {
     if (opts.cardPurchasesOnly && !(tx.type === 'expense' && opts.cardAccountIds.has(tx.account_id))) {
       return false;
+    }
+    if (opts.savingsOnly) {
+      const isInvestment = tx.type === 'investment';
+      const isUsdPurchase =
+        tx.type === 'transfer' &&
+        tx.currency === 'ARS' &&
+        Boolean(tx.to_account_id) &&
+        !opts.cardAccountIds.has(tx.account_id) &&
+        !opts.cardAccountIds.has(tx.to_account_id!) &&
+        Boolean(tx.to_amount && tx.to_amount > 0) &&
+        opts.accountCurrencyMap?.get(tx.to_account_id!) === 'USD';
+      if (!isInvestment && !isUsdPurchase) {
+        return false;
+      }
     }
     if (
       opts.selectedAccount &&
@@ -131,7 +147,7 @@ export function filterPaidStatementItems(
     opts.selectedCategory || opts.selectedTag || opts.selectedAccount || q
   );
   if (!hasDrilldownFilter) return [];
-  if (opts.cardPurchasesOnly) return [];
+  if (opts.cardPurchasesOnly || opts.savingsOnly) return [];
   if (opts.typeFilter && opts.typeFilter !== 'expense') return [];
 
   return items.filter((item) => {
