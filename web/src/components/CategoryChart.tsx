@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import { formatMoney } from '../api';
 import type { CategoryBreakdown } from '../types';
@@ -13,12 +14,14 @@ interface CustomTooltipProps {
   payload?: Array<{ payload: CategoryBreakdown }>;
 }
 
+const COLLAPSED_LIMIT = 7;
+
 function CustomCategoryTooltip({ active, payload }: CustomTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   const item = payload[0].payload;
   return (
-    <div className="rounded-xl border border-zinc-700 bg-zinc-900/95 px-3 py-2 shadow-xl backdrop-blur-sm">
-      <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+    <div className="rounded-xl border border-white/15 bg-[#171b22] px-3 py-2 shadow-xl">
+      <div className="flex items-center gap-2 text-xs font-medium text-[#f3f5f8]">
         <span
           className="h-2.5 w-2.5 shrink-0 rounded-full"
           style={{ backgroundColor: item.color }}
@@ -28,42 +31,60 @@ function CustomCategoryTooltip({ active, payload }: CustomTooltipProps) {
         </span>
       </div>
       <div className="mt-1 flex items-baseline gap-2 tabular-nums">
-        <span className="text-sm font-bold text-white">{formatMoney(item.total)}</span>
-        <span className="text-[11px] text-zinc-400">{item.percentage}%</span>
+        <span className="text-sm font-bold text-[#f3f5f8]">{formatMoney(item.total)}</span>
+        <span className="text-xs text-[#a1a9b8]">{item.percentage}%</span>
       </div>
     </div>
   );
 }
 
 export function CategoryChart({ data, selectedCategory, onSelectCategory }: Props) {
+  const [showAll, setShowAll] = useState(false);
+  const totalSpent = data.reduce((sum, item) => sum + item.total, 0);
+  const selectedItem = selectedCategory
+    ? data.find((item) => item.category_id === selectedCategory) ?? null
+    : null;
+
+  const baseList = showAll || data.length <= COLLAPSED_LIMIT ? data : data.slice(0, COLLAPSED_LIMIT);
+  const visibleList =
+    selectedItem && !baseList.some((item) => item.category_id === selectedItem.category_id)
+      ? [...baseList, selectedItem]
+      : baseList;
+
   return (
-    <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
+    <div className="rounded-2xl border border-white/10 bg-[var(--bg-surface)] p-4">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-zinc-200">Gastos por categoría</h3>
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">Gastos por categoría</h3>
+          <span className="rounded-md border border-white/10 bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
+            ARS
+          </span>
+        </div>
         {selectedCategory && (
           <button
             type="button"
             onClick={() => onSelectCategory('')}
-            className="text-xs text-emerald-400 hover:underline"
+            className="text-xs font-medium text-[var(--filter-ink)] hover:underline"
           >
             Limpiar filtro
           </button>
         )}
       </div>
+
       {data.length === 0 ? (
-        <div className="flex h-64 items-center justify-center text-sm text-zinc-500">
+        <div className="flex h-60 items-center justify-center text-sm text-[var(--text-muted)]">
           Sin gastos registrados en este período.
         </div>
       ) : (
         <div className="mt-3 grid grid-cols-1 items-center gap-4 sm:grid-cols-2">
-          <div className="h-56 w-full">
+          <div className="relative h-56 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
                   data={data}
                   dataKey="total"
                   nameKey="name"
-                  innerRadius={54}
+                  innerRadius={56}
                   outerRadius={86}
                   paddingAngle={2}
                   className="cursor-pointer"
@@ -83,7 +104,7 @@ export function CategoryChart({ data, selectedCategory, onSelectCategory }: Prop
                         key={entry.category_id}
                         fill={entry.color}
                         fillOpacity={active ? 1 : 0.3}
-                        stroke={selectedCategory === entry.category_id ? '#34d399' : 'transparent'}
+                        stroke={selectedCategory === entry.category_id ? '#60a5fa' : 'transparent'}
                         strokeWidth={selectedCategory === entry.category_id ? 2 : 0}
                       />
                     );
@@ -92,35 +113,63 @@ export function CategoryChart({ data, selectedCategory, onSelectCategory }: Prop
                 <Tooltip content={<CustomCategoryTooltip />} />
               </PieChart>
             </ResponsiveContainer>
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+              <span className="max-w-[96px] truncate text-xs text-[var(--text-muted)]">
+                {selectedItem ? selectedItem.name : 'Total ARS'}
+              </span>
+              <span className="mt-0.5 text-sm font-bold text-[var(--text-primary)] tabular-nums">
+                {formatMoney(selectedItem ? selectedItem.total : totalSpent)}
+              </span>
+              {selectedItem && (
+                <span className="text-xs text-[var(--filter-ink)] tabular-nums">
+                  {selectedItem.percentage}%
+                </span>
+              )}
+            </div>
           </div>
-          <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
-            {data.map((item) => {
+
+          <div className="space-y-1">
+            {visibleList.map((item) => {
               const active = selectedCategory === item.category_id;
               return (
                 <button
                   key={item.category_id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => onSelectCategory(active ? '' : item.category_id)}
-                  className={`flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-left text-xs transition ${
-                    active ? 'bg-zinc-800 ring-1 ring-emerald-500/60' : 'hover:bg-zinc-800/60'
+                  className={`flex min-h-[36px] w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
+                    active
+                      ? 'bg-[var(--filter-surface)] ring-1 ring-[var(--filter-border)]'
+                      : 'hover:bg-white/[0.04]'
                   }`}
                 >
-                  <div className="flex items-center gap-2 truncate">
+                  <div className="flex min-w-0 items-center gap-2">
                     <span
                       className="h-2.5 w-2.5 shrink-0 rounded-full"
                       style={{ backgroundColor: item.color }}
                     />
-                    <span className="truncate text-zinc-200">
+                    <span className="truncate text-[var(--text-primary)]">
                       {item.icon} {item.name}
                     </span>
                   </div>
                   <div className="ml-2 shrink-0 text-right tabular-nums">
-                    <span className="font-medium text-zinc-100">{formatMoney(item.total)}</span>
-                    <span className="ml-1.5 text-zinc-500">{item.percentage}%</span>
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {formatMoney(item.total)}
+                    </span>
+                    <span className="ml-1.5 text-[var(--text-secondary)]">{item.percentage}%</span>
                   </div>
                 </button>
               );
             })}
+            {data.length > COLLAPSED_LIMIT && (
+              <button
+                type="button"
+                onClick={() => setShowAll((prev) => !prev)}
+                className="mt-1 inline-flex min-h-[34px] w-full items-center justify-center rounded-lg border border-white/8 bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
+              >
+                {showAll ? 'Ver menos' : `Ver todas (${data.length})`}
+              </button>
+            )}
           </div>
         </div>
       )}
