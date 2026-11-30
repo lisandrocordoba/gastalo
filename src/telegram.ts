@@ -29,6 +29,7 @@ import {
   listTransactions,
   updateTransaction,
 } from './db';
+import { fxSnapshotToRates, resolveFxSnapshot } from './fx';
 import { answerFinancialQuery, parseMessageWithGemini } from './gemini';
 import {
   addMonths,
@@ -558,14 +559,21 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
       return;
     }
     const month = arg || today.slice(0, 7);
-    const summary = await getMonthSummary(env.DB, month, 'cash', today);
+    const fx = await resolveFxSnapshot(env.DB);
+    const summary = await getMonthSummary(env.DB, month, 'cash', today, fxSnapshotToRates(fx));
     const lines = [
       `📅 <b>Resumen ${month}</b>\n`,
       `💚 <b>Ingresos:</b> ${formatCurrency(summary.income, defaultCurrency)}`,
       `💸 <b>Gastos consumo:</b> ${formatCurrency(summary.expense, defaultCurrency)}`,
     ];
     if (summary.card_purchases > 0) {
-      lines.push(`💳 <b>Compras con TC:</b> ${formatCurrency(summary.card_purchases, defaultCurrency)}`);
+      const fxNote =
+        summary.card_purchases_fx_ars > 0 && fx.usd_to_ars
+          ? ` <i>(incl. ref. ${escapeHtml(fx.source_label)} ${formatCurrency(fx.usd_to_ars, 'ARS')})</i>`
+          : '';
+      lines.push(
+        `💳 <b>Compras con TC:</b> ${formatCurrency(summary.card_purchases, defaultCurrency)}${fxNote}`
+      );
     }
     if (summary.card_purchases_usd > 0) {
       lines.push(
@@ -577,11 +585,23 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
         `💳 <b>Compras con TC (BRL):</b> ${formatCurrency(summary.card_purchases_brl, 'BRL')}`
       );
     }
-    if (summary.investment > 0) {
-      lines.push(`🪙 <b>Invertido:</b> ${formatCurrency(summary.investment, defaultCurrency)}`);
+    if (summary.savings_total > 0) {
+      const parts: string[] = [];
+      if (summary.investment > 0) {
+        parts.push(`Inv. ${formatCurrency(summary.investment, defaultCurrency)}`);
+      }
+      if (summary.usd_savings > 0) {
+        parts.push(`USD ${formatCurrency(summary.usd_savings, defaultCurrency)}`);
+      }
+      const detail = parts.length > 0 ? ` <i>(${parts.join(' + ')})</i>` : '';
+      lines.push(
+        `🪙 <b>Ahorro / Inversión:</b> ${formatCurrency(summary.savings_total, defaultCurrency)}${detail}`
+      );
     }
+    const rateSuffix =
+      summary.savings_rate !== null ? ` <i>(${summary.savings_rate}% de ingresos)</i>` : '';
     lines.push(
-      `⚖️ <b>Balance (Ingresos - Gastos):</b> ${formatCurrency(summary.net, defaultCurrency)}`
+      `⚖️ <b>Capacidad de ahorro:</b> ${formatCurrency(summary.net, defaultCurrency)}${rateSuffix}`
     );
     if (summary.usd_expense > 0) {
       lines.push(`💵 <b>Gastos USD:</b> ${formatCurrency(summary.usd_expense, 'USD')}`);
@@ -624,24 +644,35 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
 
   if (cmd === '/futuro') {
     const nextMonth = addMonths(currentMonthInTimezone(tz), 1);
-    const proj = await getFutureProjection(env.DB, nextMonth, 3, defaultCurrency);
+    const fx = await resolveFxSnapshot(env.DB);
+    const proj = await getFutureProjection(
+      env.DB,
+      nextMonth,
+      3,
+      defaultCurrency,
+      fxSnapshotToRates(fx)
+    );
     const lines = ['🔮 <b>Proyección próximos 3 meses</b>\n'];
+    const hasEstimatedFx = proj.months.some((m) => m.fx_estimated_ars > 0);
+    if (hasEstimatedFx && fx.usd_to_ars) {
+      lines.push(
+        `💱 <i>Ref. USD (${escapeHtml(fx.source_label)}): ${formatCurrency(fx.usd_to_ars, 'ARS')}</i>\n`
+      );
+    }
 
     for (const m of proj.months) {
+      const totalUsd = m.recurring_usd_total_amount + m.installments_usd_total_amount;
+      const totalBrl = m.recurring_brl_total_amount + m.installments_brl_total_amount;
       const usdPart =
-        m.recurring_usd_total_amount > 0
-          ? ` + ${formatCurrency(m.recurring_usd_total_amount, 'USD')}`
-          : '';
+        totalUsd > 0 ? ` + ${formatCurrency(totalUsd, 'USD')}` : '';
       const brlPart =
-        m.recurring_brl_total_amount > 0
-          ? ` + ${formatCurrency(m.recurring_brl_total_amount, 'BRL')}`
-          : '';
+        totalBrl > 0 ? ` + ${formatCurrency(totalBrl, 'BRL')}` : '';
       lines.push(
         `📅 <b>${m.month}:</b> ${formatCurrency(m.total_committed, defaultCurrency)} <i>(Cuotas ${formatCurrency(m.installments_total_amount, defaultCurrency)} + Fijos ${formatCurrency(m.recurring_total_amount, defaultCurrency)}${usdPart}${brlPart})</i>`
       );
       for (const inst of m.installments.slice(0, 5)) {
         lines.push(
-          `   • ${escapeHtml(inst.description)} (${inst.installment_number}/${inst.installments_total}): ${formatCurrency(inst.installment_amount, defaultCurrency)}`
+          `   • ${escapeHtml(inst.description)} (${inst.installment_number}/${inst.installments_total}): ${formatCurrency(inst.installment_amount, inst.currency)}`
         );
       }
     }
@@ -1315,10 +1346,12 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
           ? parsed.query_month
           : today.slice(0, 7);
       const nextMonth = addMonths(today.slice(0, 7), 1);
+      const fx = await resolveFxSnapshot(env.DB);
+      const fxRates = fxSnapshotToRates(fx);
       const [summary, recent, projection, recurringItems] = await Promise.all([
-        getMonthSummary(env.DB, targetMonth, 'cash', today),
+        getMonthSummary(env.DB, targetMonth, 'cash', today, fxRates),
         listTransactions(env.DB, { month: targetMonth, limit: 30 }),
-        getFutureProjection(env.DB, nextMonth, 3, defaultCurrency),
+        getFutureProjection(env.DB, nextMonth, 3, defaultCurrency, fxRates),
         listRecurringItems(env.DB),
       ]);
       const answer = await answerFinancialQuery(env, {

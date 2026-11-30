@@ -2195,3 +2195,463 @@ describe('Lote 2: partial/multiple payments, BRL/USD accounting, recurring match
     expect(summary.overdue_card_alerts).toEqual(alerts);
   });
 });
+
+describe('FX consolidation and savings capacity (v3.2)', () => {
+  const makeTx = (overrides: Partial<Transaction>): Transaction => ({
+    id: 'tx',
+    type: 'expense',
+    amount: 0,
+    currency: 'ARS',
+    account_id: 'wallet_ars',
+    to_account_id: null,
+    to_amount: null,
+    category_id: null,
+    description: 'Movimiento',
+    occurred_at: '2026-11-10',
+    source: 'web',
+    raw_input: null,
+    telegram_message_id: null,
+    installments_total: null,
+    first_installment_month: null,
+    statement_month: null,
+    budget_month: null,
+    third_party_name: null,
+    linked_group_id: null,
+    tags: [],
+    created_at: '2026-11-10T10:00:00Z',
+    ...overrides,
+  });
+
+  const accounts: Account[] = [
+    {
+      id: 'wallet_ars',
+      name: 'Billetera ARS',
+      type: 'wallet',
+      currency: 'ARS',
+      initial_balance: 0,
+      color: '#009EE3',
+      is_default: 1,
+      due_day: null,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'reservas_ars',
+      name: 'Reservas ARS',
+      type: 'savings',
+      currency: 'ARS',
+      initial_balance: 0,
+      color: '#10B981',
+      is_default: 0,
+      due_day: null,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'wallet_usd',
+      name: 'Caja USD',
+      type: 'savings',
+      currency: 'USD',
+      initial_balance: 500,
+      color: '#22C55E',
+      is_default: 0,
+      due_day: null,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'card_ars',
+      name: 'Tarjeta ARS',
+      type: 'credit_card',
+      currency: 'ARS',
+      initial_balance: 0,
+      color: '#6366F1',
+      is_default: 0,
+      due_day: 9,
+      closing_day: 27,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'card_usd',
+      name: 'Tarjeta USD',
+      type: 'credit_card',
+      currency: 'USD',
+      initial_balance: 0,
+      color: '#8B5CF6',
+      is_default: 0,
+      due_day: 9,
+      closing_day: 27,
+      created_at: '2026-01-01',
+    },
+  ];
+
+  const categories: Category[] = [
+    { id: 'suscripciones', name: 'Suscripciones', icon: '📱', type: 'expense', color: '#6366F1' },
+    { id: 'compras', name: 'Compras', icon: '🛍️', type: 'expense', color: '#0EA5E9' },
+    { id: 'otros', name: 'Otros', icon: '📦', type: 'both', color: '#9E9E9E' },
+  ];
+
+  const tags: Tag[] = [{ id: 'cloud', name: 'cloud', color: '#0EA5E9' }];
+
+  it('consolidates USD/BRL recurring and USD installments into ARS projection totals using FX rates', () => {
+    const txs: Transaction[] = [
+      makeTx({
+        id: 'inst_ars',
+        type: 'expense',
+        amount: 60000,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        description: 'Compra ARS 3x',
+        occurred_at: '2026-11-05',
+        installments_total: 3,
+        first_installment_month: '2026-12',
+      }),
+      makeTx({
+        id: 'inst_usd',
+        type: 'expense',
+        amount: 30,
+        currency: 'USD',
+        account_id: 'card_usd',
+        description: 'Compra USD 3x',
+        occurred_at: '2026-11-06',
+        installments_total: 3,
+        first_installment_month: '2026-12',
+      }),
+    ];
+
+    const recurring: RecurringItem[] = [
+      {
+        id: 'rec_usd',
+        name: 'Cloud AI',
+        type: 'expense',
+        amount: 5,
+        currency: 'USD',
+        account_id: 'card_usd',
+        category_id: 'suscripciones',
+        day_of_month: null,
+        start_month: '2026-11',
+        active: 1,
+        created_at: '2026-11-01',
+      },
+      {
+        id: 'rec_brl',
+        name: 'Servicio BRL',
+        type: 'expense',
+        amount: 20,
+        currency: 'BRL',
+        account_id: 'wallet_ars',
+        category_id: 'suscripciones',
+        day_of_month: 10,
+        start_month: '2026-12',
+        active: 1,
+        created_at: '2026-11-01',
+      },
+    ];
+
+    const proj = computeFutureProjection(txs, recurring, 35000, '2026-12', 2, {
+      usd_to_ars: 1200,
+      brl_to_ars: 210,
+    });
+
+    const dec = proj.months[0];
+    // ARS installments: 20,000; USD installments: 10 USD; USD recurring: 5 USD -> 15 USD * 1200 = 18,000
+    // BRL recurring: 20 BRL * 210 = 4,200 -> fx_estimated_ars = 22,200 -> total_committed = 42,200
+    expect(dec.installments_total_amount).toBe(20000);
+    expect(dec.installments_usd_total_amount).toBe(10);
+    expect(dec.recurring_usd_total_amount).toBe(5);
+    expect(dec.recurring_brl_total_amount).toBe(20);
+    expect(dec.fx_estimated_ars).toBe(22200);
+    expect(dec.total_committed).toBe(42200);
+    expect(proj.next_month_coverage_delta).toBe(-7200);
+    expect(dec.installments.map((i) => i.currency)).toEqual(['ARS', 'USD']);
+    expect(dec.recurring.map((r) => r.id)).toEqual(['rec_usd', 'rec_brl']);
+  });
+
+  it('prevents double-counting on 2-step pass-through USD card payment and ignores ARS Reservas transfers in savings', () => {
+    const txs: Transaction[] = [
+      makeTx({
+        id: 'inc_nov',
+        type: 'income',
+        amount: 1000000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        description: 'Sueldo',
+        occurred_at: '2026-11-01',
+      }),
+      // ARS -> ARS Reservas transfer MUST NOT count as savings
+      makeTx({
+        id: 'to_reservas',
+        type: 'transfer',
+        amount: 200000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'reservas_ars',
+        description: 'Reserva cuotas',
+        occurred_at: '2026-11-02',
+      }),
+      // Investment counts as savings
+      makeTx({
+        id: 'inv_nov',
+        type: 'investment',
+        amount: 150000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        description: 'CEDEARs',
+        occurred_at: '2026-11-03',
+      }),
+      // USD card purchase in Oct for Nov statement
+      makeTx({
+        id: 'usd_sub',
+        type: 'expense',
+        amount: 6.69,
+        currency: 'USD',
+        account_id: 'card_usd',
+        category_id: 'suscripciones',
+        description: 'Hosting Cloud',
+        occurred_at: '2026-10-15',
+        statement_month: '2026-11',
+        tags: ['cloud'],
+      }),
+      // Step 1: Buy exact US$ 6.69 for $ 8,362.50 (effective rate $ 1,250/USD)
+      makeTx({
+        id: 'buy_usd_exact',
+        type: 'transfer',
+        amount: 8362.5,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'wallet_usd',
+        to_amount: 6.69,
+        description: 'Compra USD para pagar tarjeta',
+        occurred_at: '2026-11-08',
+      }),
+      // Step 2: Pay USD card from USD account
+      makeTx({
+        id: 'pay_usd_from_usd',
+        type: 'transfer',
+        amount: 6.69,
+        currency: 'USD',
+        account_id: 'wallet_usd',
+        to_account_id: 'card_usd',
+        description: 'Pago resumen Tarjeta USD',
+        occurred_at: '2026-11-09',
+        statement_month: '2026-11',
+      }),
+      // New USD card purchase in Nov (affects card_purchases, NOT Nov cash expense)
+      makeTx({
+        id: 'usd_nov_card',
+        type: 'expense',
+        amount: 10,
+        currency: 'USD',
+        account_id: 'card_usd',
+        category_id: 'suscripciones',
+        description: 'App Pro',
+        occurred_at: '2026-11-12',
+        statement_month: '2026-12',
+      }),
+    ];
+
+    // Even though reference MEP is 1200, pass-through USD uses exact bought rate (1250) -> 8362.50 and usd_savings = 0
+    const fxRates = { usd_to_ars: 1200, brl_to_ars: 210 };
+    const summary = computePeriodMetrics(accounts, txs, categories, tags, {
+      from: '2026-11-01',
+      to: '2026-11-30',
+      basis: 'cash',
+      statementMonth: '2026-11',
+      fxRates,
+    });
+
+    expect(summary.income).toBe(1000000);
+    expect(summary.expense).toBe(8362.5);
+    expect(summary.expense_fx_ars).toBe(8362.5);
+    expect(summary.usd_expense).toBe(6.69);
+    expect(summary.investment).toBe(150000);
+    expect(summary.usd_savings).toBe(0);
+    expect(summary.savings_total).toBe(150000);
+    expect(summary.net).toBe(991637.5);
+    expect(summary.net_after_investment).toBe(841637.5);
+    expect(summary.savings_rate).toBe(99.2);
+    // Card purchases in Nov consolidates US$ 10 at ref MEP 1200 -> $ 12,000
+    expect(summary.card_purchases).toBe(12000);
+    expect(summary.card_purchases_ars).toBe(0);
+    expect(summary.card_purchases_fx_ars).toBe(12000);
+    expect(summary.card_purchases_usd).toBe(10);
+    // Paid statement item attributed in ARS with original USD metadata
+    expect(summary.paid_statement_items).toHaveLength(1);
+    expect(summary.paid_statement_items[0]).toMatchObject({
+      transaction_id: 'usd_sub',
+      prorated_amount: 8362.5,
+      currency: 'ARS',
+      original_currency: 'USD',
+      original_amount: 6.69,
+    });
+    expect(summary.by_category).toEqual([
+      expect.objectContaining({ category_id: 'suscripciones', total: 8362.5 }),
+    ]);
+    expect(summary.by_tag).toEqual([
+      expect.objectContaining({ tag_id: 'cloud', total: 8362.5 }),
+    ]);
+
+    // Parity with computeMonthlyHistory
+    const history = computeMonthlyHistory(accounts, txs, {
+      from: '2026-11-01',
+      to: '2026-11-30',
+      basis: 'cash',
+      fxRates,
+    });
+    expect(history.find((h) => h.month === '2026-11')).toEqual({
+      month: '2026-11',
+      income: 1000000,
+      expense: 8362.5,
+      investment: 150000,
+      usd_savings: 0,
+      saved: 150000,
+      savings_capacity: 991637.5,
+      savings_rate: 99.2,
+    });
+  });
+
+  it('reconciles partial USD purchase + spend, old-savings USD spend, and USD round-trip sales accurately', () => {
+    const fxRates = { usd_to_ars: 1200, brl_to_ars: 210 };
+
+    // Month 1 (2026-09): Buy US$ 500 at 1250 ($ 625,000), spend US$ 10 directly -> expense $ 12,500 + usd_savings $ 612,500 = $ 625,000
+    // Month 2 (2026-10): Spend US$ 50 from old savings (no purchase) -> expense $ 60,000 (at MEP 1200), usd_savings = $ 0
+    // Month 3 (2026-11): Buy US$ 100 for $ 120,000, sell US$ 100 for $ 118,000 -> net USD = 0 -> usd_savings = $ 0
+    const txs: Transaction[] = [
+      makeTx({
+        id: 'inc_sep',
+        type: 'income',
+        amount: 1000000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        description: 'Sueldo Sep',
+        occurred_at: '2026-09-01',
+      }),
+      makeTx({
+        id: 'buy_500_sep',
+        type: 'transfer',
+        amount: 625000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'wallet_usd',
+        to_amount: 500,
+        description: 'Compra USD',
+        occurred_at: '2026-09-05',
+      }),
+      makeTx({
+        id: 'exp_10_sep',
+        type: 'expense',
+        amount: 10,
+        currency: 'USD',
+        account_id: 'wallet_usd',
+        category_id: 'compras',
+        description: 'Compra directa USD',
+        occurred_at: '2026-09-10',
+      }),
+      makeTx({
+        id: 'inc_oct',
+        type: 'income',
+        amount: 800000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        description: 'Sueldo Oct',
+        occurred_at: '2026-10-01',
+      }),
+      makeTx({
+        id: 'exp_50_oct',
+        type: 'expense',
+        amount: 50,
+        currency: 'USD',
+        account_id: 'wallet_usd',
+        category_id: 'compras',
+        description: 'Gasto desde ahorros USD',
+        occurred_at: '2026-10-12',
+      }),
+      makeTx({
+        id: 'inc_nov',
+        type: 'income',
+        amount: 900000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        description: 'Sueldo Nov',
+        occurred_at: '2026-11-01',
+      }),
+      makeTx({
+        id: 'buy_100_nov',
+        type: 'transfer',
+        amount: 120000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'wallet_usd',
+        to_amount: 100,
+        description: 'Compra 100 USD',
+        occurred_at: '2026-11-03',
+      }),
+      makeTx({
+        id: 'sell_100_nov',
+        type: 'transfer',
+        amount: 100,
+        currency: 'USD',
+        account_id: 'wallet_usd',
+        to_account_id: 'wallet_ars',
+        to_amount: 118000,
+        description: 'Venta 100 USD',
+        occurred_at: '2026-11-15',
+      }),
+    ];
+
+    const history = computeMonthlyHistory(accounts, txs, {
+      from: '2026-09-01',
+      to: '2026-11-30',
+      basis: 'cash',
+      fxRates,
+    });
+
+    expect(history).toEqual([
+      {
+        month: '2026-09',
+        income: 1000000,
+        expense: 12500,
+        investment: 0,
+        usd_savings: 612500,
+        saved: 612500,
+        savings_capacity: 987500,
+        savings_rate: 98.8,
+      },
+      {
+        month: '2026-10',
+        income: 800000,
+        expense: 60000,
+        investment: 0,
+        usd_savings: 0,
+        saved: 0,
+        savings_capacity: 740000,
+        savings_rate: 92.5,
+      },
+      {
+        month: '2026-11',
+        income: 900000,
+        expense: 0,
+        investment: 0,
+        usd_savings: 0,
+        saved: 0,
+        savings_capacity: 900000,
+        savings_rate: 100,
+      },
+    ]);
+
+    for (const point of history) {
+      const { start, end } = getMonthDateRange(point.month);
+      const summary = computePeriodMetrics(accounts, txs, categories, tags, {
+        from: start,
+        to: end,
+        basis: 'cash',
+        statementMonth: point.month,
+        fxRates,
+      });
+      expect(summary.income).toBe(point.income);
+      expect(summary.expense).toBe(point.expense);
+      expect(summary.investment).toBe(point.investment);
+      expect(summary.usd_savings).toBe(point.usd_savings);
+      expect(summary.savings_total).toBe(point.saved);
+      expect(summary.net).toBe(point.savings_capacity);
+      expect(summary.savings_rate).toBe(point.savings_rate);
+    }
+  });
+});

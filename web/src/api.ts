@@ -4,6 +4,8 @@ import type {
   AccountingBasis,
   BootstrapResponse,
   Category,
+  FxSettingsPatch,
+  FxSnapshot,
   RecurringItem,
   Tag,
   Transaction,
@@ -336,6 +338,18 @@ export function updateRecurringItem(
 export function deleteRecurringItem(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/recurring/${encodeURIComponent(id)}`, {
     method: 'DELETE',
+  });
+}
+
+export function fetchFxSettings(refresh = false): Promise<{ fx: FxSnapshot }> {
+  const qs = refresh ? '?refresh=1' : '';
+  return apiFetch<{ fx: FxSnapshot }>(`/api/settings/fx${qs}`);
+}
+
+export function updateFxSettings(patch: FxSettingsPatch): Promise<{ fx: FxSnapshot }> {
+  return apiFetch<{ fx: FxSnapshot }>('/api/settings/fx', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
   });
 }
 

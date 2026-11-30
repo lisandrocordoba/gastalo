@@ -15,6 +15,40 @@ export interface Env {
 export const SUPPORTED_CURRENCIES = ['ARS', 'USD', 'BRL'] as const;
 export type SupportedCurrency = (typeof SUPPORTED_CURRENCIES)[number];
 
+export type FxQuoteSource = 'mep' | 'oficial' | 'tarjeta' | 'blue' | 'manual';
+
+export interface FxRatesInput {
+  usd_to_ars?: number | null;
+  brl_to_ars?: number | null;
+}
+
+export interface FxQuoteOption {
+  compra: number | null;
+  venta: number;
+  updated_at: string | null;
+}
+
+export interface FxSnapshot {
+  usd_source: FxQuoteSource;
+  usd_to_ars: number | null;
+  brl_to_ars: number | null;
+  usd_manual_rate: number | null;
+  brl_manual_rate: number | null;
+  available_usd_rates: Partial<Record<'mep' | 'oficial' | 'tarjeta' | 'blue', FxQuoteOption>>;
+  available_brl_rate: FxQuoteOption | null;
+  fetched_at: string | null;
+  is_manual: boolean;
+  is_stale: boolean;
+  source_label: string;
+}
+
+export interface FxSettingsPatch {
+  usd_source?: FxQuoteSource;
+  usd_manual_rate?: number | null;
+  brl_manual_rate?: number | null;
+  refresh?: boolean;
+}
+
 export type AccountType = 'wallet' | 'savings' | 'credit_card' | 'cash';
 
 export type AccountingBasis = 'cash' | 'accrual';
@@ -326,6 +360,8 @@ export interface PaidStatementItem {
   installment_amount: number;
   prorated_amount: number;
   currency: string;
+  original_currency?: string;
+  original_amount?: number;
 }
 
 export interface MonthSummary {
@@ -335,10 +371,16 @@ export interface MonthSummary {
   basis: AccountingBasis;
   income: number;
   expense: number;
+  expense_fx_ars: number;
   card_purchases: number;
+  card_purchases_ars: number;
+  card_purchases_fx_ars: number;
   card_purchases_usd: number;
   card_purchases_brl: number;
   investment: number;
+  usd_savings: number;
+  savings_total: number;
+  savings_rate: number | null;
   net: number;
   net_after_investment: number;
   usd_expense: number;
@@ -357,6 +399,11 @@ export interface MonthlyHistoryPoint {
   month: string;
   income: number;
   expense: number;
+  investment: number;
+  usd_savings: number;
+  saved: number;
+  savings_capacity: number;
+  savings_rate: number | null;
 }
 
 export interface RecurringItem {
@@ -389,6 +436,7 @@ export interface ProjectedInstallment {
   transaction_id: string;
   description: string;
   account_id: string;
+  currency: string;
   installment_number: number;
   installments_total: number;
   installment_amount: number;
@@ -399,10 +447,13 @@ export interface MonthProjection {
   month: string;
   installments: ProjectedInstallment[];
   installments_total_amount: number;
+  installments_usd_total_amount: number;
+  installments_brl_total_amount: number;
   recurring: RecurringItem[];
   recurring_total_amount: number;
   recurring_usd_total_amount: number;
   recurring_brl_total_amount: number;
+  fx_estimated_ars: number;
   total_committed: number;
 }
 

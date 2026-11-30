@@ -35,6 +35,7 @@ import {
   updateTag,
   updateTransaction,
 } from './db';
+import { fxSnapshotToRates, resolveFxSnapshot, saveFxConfig } from './fx';
 import type { TelegramUpdate } from './telegram';
 import {
   SUPPORTED_CURRENCIES,
@@ -46,6 +47,7 @@ import {
   type CategoryPatch,
   type CategoryType,
   type Env,
+  type FxSettingsPatch,
   type PayStatementInput,
   type RecurringItemInput,
   type SharedPurchaseInput,
@@ -190,6 +192,11 @@ app.get('/api/bootstrap', async (c) => {
     to,
     includeMonthlyHistory: true,
   });
+  const fx = await resolveFxSnapshot(c.env.DB, {
+    fallbackTransactions: snapshot.transactions,
+    accounts: snapshot.accounts,
+  });
+  const fxRates = fxSnapshotToRates(fx);
   const summary = computePeriodMetrics(
     snapshot.accounts,
     snapshot.transactions,
@@ -204,6 +211,7 @@ app.get('/api/bootstrap', async (c) => {
       today,
       precomputedAccounts: snapshot.accountsWithBalances,
       precomputedThirdParty: snapshot.thirdParty,
+      fxRates,
     }
   );
   const monthlyHistory = computeMonthlyHistory(snapshot.accounts, snapshot.transactions, {
@@ -211,6 +219,7 @@ app.get('/api/bootstrap', async (c) => {
     to,
     basis,
     precomputedMonthlyRows: snapshot.monthlyHistoryRows,
+    fxRates,
   });
 
   const matched = snapshot.transactions.filter((tx) => {
@@ -234,7 +243,8 @@ app.get('/api/bootstrap', async (c) => {
     snapshot.recurringItems,
     reservas,
     nextMonth,
-    3
+    3,
+    fxRates
   );
 
   return c.json({
@@ -257,6 +267,7 @@ app.get('/api/bootstrap', async (c) => {
     projection,
     cardStatements: summary.card_statements,
     overdueStatements: summary.overdue_card_alerts,
+    fx,
   });
 });
 
@@ -814,19 +825,42 @@ app.delete('/api/recurring/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+app.get('/api/settings/fx', async (c) => {
+  const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
+  const fx = await resolveFxSnapshot(c.env.DB, { forceRefresh: refresh });
+  return c.json({ fx });
+});
+
+app.put('/api/settings/fx', async (c) => {
+  const body = await c.req.json<FxSettingsPatch>();
+  if (
+    body.usd_source !== undefined ||
+    body.usd_manual_rate !== undefined ||
+    body.brl_manual_rate !== undefined
+  ) {
+    await saveFxConfig(c.env.DB, body);
+  }
+  const fx = await resolveFxSnapshot(c.env.DB, {
+    forceRefresh: Boolean(body.refresh),
+  });
+  return c.json({ fx });
+});
+
 app.get('/api/projection', async (c) => {
   const tz = c.env.TIMEZONE || 'America/Argentina/Buenos_Aires';
   const startMonth =
     parseYearMonthParam(c.req.query('startMonth'), 'startMonth') ??
     addMonths(currentMonthInTimezone(tz), 1);
   const months = parseIntRangeParam(c.req.query('months'), 1, 12, 'months') ?? 3;
+  const fx = await resolveFxSnapshot(c.env.DB);
   const projection = await getFutureProjection(
     c.env.DB,
     startMonth,
     months,
-    normalizeCurrency(c.env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS'
+    normalizeCurrency(c.env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS',
+    fxSnapshotToRates(fx)
   );
-  return c.json(projection);
+  return c.json({ ...projection, fx });
 });
 
 app.get('/api/export.csv', async (c) => {
