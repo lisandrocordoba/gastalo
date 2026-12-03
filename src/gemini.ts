@@ -494,7 +494,9 @@ export function sanitizeParsedIntent(
             }
 
             const budget_month =
-              typeof tx.budget_month === 'string' && isValidYearMonth(tx.budget_month)
+              typeof tx.budget_month === 'string' &&
+              isValidYearMonth(tx.budget_month) &&
+              tx.budget_month !== occurred_at.slice(0, 7)
                 ? tx.budget_month
                 : null;
 

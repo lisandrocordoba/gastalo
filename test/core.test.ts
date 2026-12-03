@@ -9,6 +9,7 @@ import {
   computePeriodMetrics,
   computeSavingsBalance,
   computeThirdPartyBalances,
+  effectiveTransactionDate,
   getTransactionsByIds,
   listTransactions,
   pickDefaultLiquidAccount,
@@ -639,6 +640,34 @@ describe('agnostic gemini intent sanitization', () => {
 
     expect(out.transactions[2].account_id).toBe('visa_usd');
     expect(out.transactions[2].currency).toBe('USD');
+
+    // Redundant same-month budget_month is normalized to null and preserves occurred_at sorting
+    const sameMonthBudget = sanitizeParsedIntent(
+      {
+        intent: 'record',
+        transactions: [
+          {
+            type: 'income',
+            amount: 7000,
+            currency: 'ARS',
+            account_id: 'galicia',
+            category_id: 'otros_ingresos',
+            description: 'Rendimientos mensuales',
+            occurred_at: '2026-11-30',
+            budget_month: '2026-11',
+            tags: [],
+          },
+        ],
+      },
+      { accounts, categories, today: '2026-12-03' }
+    );
+    expect(sameMonthBudget.transactions[0].budget_month).toBeNull();
+    expect(
+      effectiveTransactionDate({ occurred_at: '2026-11-30', budget_month: '2026-11' })
+    ).toBe('2026-11-30');
+    expect(
+      effectiveTransactionDate({ occurred_at: '2026-10-30', budget_month: '2026-11' })
+    ).toBe('2026-11-01');
 
     // When no account exists in requested currency, currency aligns to chosenAcc.currency
     const noBrlOut = sanitizeParsedIntent(
@@ -1367,7 +1396,7 @@ describe('D1 query helpers (listTransactions and getTransactionsByIds)', () => {
 
     expect(captured).toHaveLength(1);
     expect(captured[0].sql).toContain(
-      "CASE WHEN t.budget_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' THEN t.budget_month || '-01' ELSE t.occurred_at END >= ?"
+      "CASE WHEN t.budget_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' AND t.budget_month != substr(t.occurred_at, 1, 7) THEN t.budget_month || '-01' ELSE t.occurred_at END >= ?"
     );
     expect(captured[0].sql).toContain('(tt.tag_id = ? OR tt.tag_id = ?)');
     expect(captured[0].args).toEqual(['2026-11-01', '2026-11-30', 'Mi_Tag', 'mi_tag', 300]);
