@@ -8,6 +8,7 @@ interface Props {
 
 const SHORTCUTS: { key: string; desc: string }[] = [
   { key: 'N', desc: 'Registrar un nuevo movimiento' },
+  { key: 'Ctrl+V', desc: 'Pegar capturas dentro de Nuevo para sumar con IA' },
   { key: '/', desc: 'Ir a Movimientos y enfocar el buscador' },
   { key: '1 – 4', desc: 'Cambiar entre Panorama, Movimientos, Análisis y Futuro' },
   { key: '?', desc: 'Abrir esta guía rápida de ayuda y atajos' },
@@ -77,7 +78,8 @@ export function HelpModal({ open, onClose }: Props) {
             <span className="text-[var(--text-primary)]">“Zapatillas 120k en 3 cuotas”</span>).
           </p>
           <p className="mt-2 text-[var(--text-muted)]">
-            Comandos: <code className="text-[var(--text-subtle)]">/resumen</code>,{' '}
+            Comandos: <code className="text-[var(--text-subtle)]">/lote</code>,{' '}
+            <code className="text-[var(--text-subtle)]">/resumen</code>,{' '}
             <code className="text-[var(--text-subtle)]">/saldos</code>,{' '}
             <code className="text-[var(--text-subtle)]">/cuentas</code>,{' '}
             <code className="text-[var(--text-subtle)]">/fijos</code>,{' '}

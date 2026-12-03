@@ -13,7 +13,12 @@ import {
   listTransactions,
   pickDefaultLiquidAccount,
 } from '../src/db';
-import { sanitizeParsedIntent } from '../src/gemini';
+import {
+  resolveBatchOccurredAt,
+  sanitizeBatchExtraction,
+  sanitizeParsedIntent,
+  sumBatchItemsExact,
+} from '../src/gemini';
 import type { Account, Category, RecurringItem, Tag, Transaction } from '../src/types';
 import {
   addMonths,
@@ -2653,5 +2658,236 @@ describe('FX consolidation and savings capacity (v3.2)', () => {
       expect(summary.net).toBe(point.savings_capacity);
       expect(summary.savings_rate).toBe(point.savings_rate);
     }
+  });
+});
+
+describe('batch capture extraction sanitization and exact summation', () => {
+  const accounts = [
+    { id: 'wallet_ars', type: 'wallet' as const, currency: 'ARS', is_default: 1 },
+    { id: 'wallet_usd', type: 'savings' as const, currency: 'USD', is_default: 0 },
+  ];
+  const categories = [
+    { id: 'transporte', type: 'expense' as const },
+    { id: 'otros', type: 'expense' as const },
+    { id: 'intereses', type: 'income' as const },
+    { id: 'otros_ingresos', type: 'income' as const },
+  ];
+
+  it('deduplicates overlapping screenshots, excludes transfers/rejected rows, and sums exact cents', () => {
+    const res = sanitizeBatchExtraction(
+      {
+        suggested_type: 'expense',
+        suggested_account_id: 'wallet_ars',
+        suggested_category_id: 'transporte',
+        suggested_description: 'Transporte público',
+        suggested_tags: ['#transporte'],
+        items: [
+          // Image 0 (top scroll)
+          {
+            image_index: 0,
+            date: '2026-11-28',
+            time: '00:11',
+            merchant: 'Bus Urbano',
+            amount: 861.66,
+            currency: 'ARS',
+            kind: 'expense',
+            status: 'approved',
+            suggested_include: true,
+          },
+          {
+            image_index: 0,
+            date: '2026-11-18',
+            time: '17:03',
+            merchant: 'Bus Urbano',
+            amount: 1002.8,
+            currency: 'ARS',
+            kind: 'expense',
+            status: 'approved',
+            suggested_include: true,
+          },
+          // Image 1 overlaps 18 Nov 17:03 -> MUST be flagged as duplicate
+          {
+            image_index: 1,
+            date: '2026-11-18',
+            time: '17:03',
+            merchant: 'bus urbano',
+            amount: 1002.8,
+            currency: 'ARS',
+            kind: 'expense',
+            status: 'approved',
+            suggested_include: true,
+          },
+          // Same day, DIFFERENT time & same amount -> MUST NOT be flagged as duplicate
+          {
+            image_index: 1,
+            date: '2026-11-18',
+            time: '08:38',
+            merchant: 'Bus Urbano',
+            amount: 1002.8,
+            currency: 'ARS',
+            kind: 'expense',
+            status: 'approved',
+            suggested_include: true,
+          },
+          // Rejected charge -> auto-excluded
+          {
+            image_index: 1,
+            date: '2026-11-17',
+            time: '07:40',
+            merchant: 'Bus Urbano',
+            amount: 861.66,
+            currency: 'ARS',
+            kind: 'expense',
+            status: 'rejected',
+            suggested_include: true,
+          },
+          // Image 2 (subway search): 1 real ride + 1 false-positive person transfer
+          {
+            image_index: 2,
+            date: '2026-11-27',
+            time: '20:35',
+            merchant: 'Persona Ejemplo',
+            detail: 'Transferencia enviada',
+            amount: 4000,
+            currency: 'ARS',
+            kind: 'transfer',
+            status: 'approved',
+            suggested_include: true,
+          },
+          {
+            image_index: 2,
+            date: '2026-11-16',
+            time: '15:33',
+            merchant: 'Subte Metro',
+            amount: 1887,
+            currency: 'ARS',
+            kind: 'expense',
+            status: 'approved',
+            suggested_include: true,
+          },
+        ],
+      },
+      { accounts, categories, today: '2026-12-02', defaultCurrency: 'ARS' }
+    );
+
+    // Included: 861.66 + 1002.80 + 1002.80 + 1887.00 = 4754.26 exact
+    expect(res.included_count).toBe(4);
+    expect(res.duplicate_count).toBe(1);
+    expect(res.excluded_count).toBe(3);
+    expect(res.total_amount).toBe(4754.26);
+    // Lands on the last day of November (2026-11-30) even though today is 2026-12-02 and last item is Nov 28
+    expect(res.suggested_occurred_at).toBe('2026-11-30');
+    expect(res.suggested_type).toBe('expense');
+    expect(res.suggested_account_id).toBe('wallet_ars');
+    expect(res.suggested_category_id).toBe('transporte');
+    expect(res.suggested_tags).toEqual(['transporte']);
+
+    expect(res.items[2].is_duplicate).toBe(true);
+    expect(res.items[2].included).toBe(false);
+    expect(res.items[3].is_duplicate).toBe(false);
+    expect(res.items[3].included).toBe(true);
+    expect(res.items[4].included).toBe(false);
+    expect(res.items[4].exclude_reason).toBe('Rechazado / cancelado');
+    expect(res.items[5].included).toBe(false);
+    expect(res.items[5].exclude_reason).toBe('Transferencia (distinto al resto)');
+  });
+
+  it('keeps untimed identical rows within the same image, deduplicates across images, and handles income batches', () => {
+    const res = sanitizeBatchExtraction(
+      {
+        suggested_type: 'income',
+        suggested_category_id: 'intereses',
+        suggested_description: 'Rendimientos mensuales',
+        items: [
+          {
+            image_index: 0,
+            date: '2026-11-29',
+            time: null,
+            merchant: 'Rendimiento diario',
+            amount: 312.45,
+            currency: 'ARS',
+            kind: 'income',
+            status: 'approved',
+            suggested_include: true,
+          },
+          // Same image, same day, no time -> keep both
+          {
+            image_index: 0,
+            date: '2026-11-29',
+            time: null,
+            merchant: 'Rendimiento diario',
+            amount: 312.45,
+            currency: 'ARS',
+            kind: 'income',
+            status: 'approved',
+            suggested_include: true,
+          },
+          // Different image, same day/merchant/amount -> duplicate across screenshots
+          {
+            image_index: 1,
+            date: '2026-11-29',
+            time: null,
+            merchant: 'Rendimiento diario',
+            amount: 312.45,
+            currency: 'ARS',
+            kind: 'income',
+            status: 'approved',
+            suggested_include: true,
+          },
+          // Mixed currency item -> adds warning and excluded from ARS sum
+          {
+            image_index: 1,
+            date: '2026-11-30',
+            time: null,
+            merchant: 'Interes USD',
+            amount: 5.5,
+            currency: 'USD',
+            kind: 'income',
+            status: 'approved',
+            suggested_include: true,
+          },
+        ],
+      },
+      { accounts, categories, today: '2026-12-02', defaultCurrency: 'ARS' }
+    );
+
+    expect(res.suggested_type).toBe('income');
+    expect(res.suggested_category_id).toBe('intereses');
+    expect(res.duplicate_count).toBe(1);
+    expect(res.total_amount).toBe(624.9);
+    expect(res.suggested_occurred_at).toBe('2026-11-30');
+    expect(res.warnings.length).toBeGreaterThan(0);
+    expect(sumBatchItemsExact(res.items, 'USD')).toBe(5.5);
+  });
+
+  it('resolves last calendar day of the target month across 28/29/30/31-day months and majority month', () => {
+    expect(
+      resolveBatchOccurredAt(
+        [
+          { date: '2026-02-05', included: true },
+          { date: '2026-02-18', included: true },
+        ],
+        '2026-03-02'
+      )
+    ).toBe('2026-02-28');
+
+    expect(
+      resolveBatchOccurredAt([{ date: '2028-02-10', included: true }], '2028-03-01')
+    ).toBe('2028-02-29');
+
+    expect(
+      resolveBatchOccurredAt(
+        [
+          { date: '2026-11-05', included: true },
+          { date: '2026-11-18', included: true },
+          { date: '2026-12-01', included: true },
+        ],
+        '2026-12-02'
+      )
+    ).toBe('2026-11-30');
+
+    expect(
+      resolveBatchOccurredAt([{ date: '2027-01-12', included: true }], '2027-02-01')
+    ).toBe('2027-01-31');
   });
 });

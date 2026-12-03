@@ -2,6 +2,8 @@ import type {
   AccountType,
   AccountWithBalance,
   AccountingBasis,
+  BatchExtractionResult,
+  BatchImageInput,
   BootstrapResponse,
   Category,
   FxSettingsPatch,
@@ -150,6 +152,16 @@ export function createSharedPurchase(
   return apiFetch('/api/transactions/shared', {
     method: 'POST',
     body: JSON.stringify(input),
+  });
+}
+
+export function extractBatchFromCaptures(payload: {
+  images: BatchImageInput[];
+  hint?: string;
+}): Promise<{ extraction: BatchExtractionResult }> {
+  return apiFetch('/api/transactions/extract-batch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

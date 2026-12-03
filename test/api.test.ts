@@ -1512,5 +1512,46 @@ describe('Backend HTTP/D1 API integration', () => {
       expect(snap3.brl_to_ars).toBe(212.5);
       expect(snap3.is_stale).toBe(true);
     });
+
+    it('validates POST /api/transactions/extract-batch payloads strictly', async () => {
+      const noImages = await apiJson(env, '/api/transactions/extract-batch', {
+        method: 'POST',
+        body: JSON.stringify({ images: [] }),
+      });
+      expect(noImages.status).toBe(400);
+
+      const tooMany = await apiJson(env, '/api/transactions/extract-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          images: Array.from({ length: 7 }, () => ({ base64: 'AAAA', mimeType: 'image/png' })),
+        }),
+      });
+      expect(tooMany.status).toBe(400);
+
+      const badMime = await apiJson(env, '/api/transactions/extract-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          images: [{ base64: 'AAAA', mimeType: 'image/gif' }],
+        }),
+      });
+      expect(badMime.status).toBe(400);
+
+      const badBase64 = await apiJson(env, '/api/transactions/extract-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          images: [{ base64: '***not-base64***', mimeType: 'image/png' }],
+        }),
+      });
+      expect(badBase64.status).toBe(400);
+
+      const missingKeyEnv = makeEnv(db, { GEMINI_API_KEY: '' });
+      const noKeyRes = await apiJson(missingKeyEnv, '/api/transactions/extract-batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          images: [{ base64: 'AAAA', mimeType: 'image/png' }],
+        }),
+      });
+      expect(noKeyRes.status).toBe(503);
+    });
   });
 });

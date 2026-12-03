@@ -17,6 +17,7 @@ import {
   Receipt,
   RefreshCw,
   Settings,
+  Sparkles,
   Trash2,
   Wallet,
 } from 'lucide-react';
@@ -69,7 +70,7 @@ import { SummaryCards, type SummaryFlowFilter } from './components/SummaryCards'
 import { TagsPanel } from './components/TagsPanel';
 import { Toast, type ToastState } from './components/Toast';
 import { TransactionList } from './components/TransactionList';
-import { TransactionModal } from './components/TransactionModal';
+import { TransactionModal, type TransactionModalMode } from './components/TransactionModal';
 import type {
   AccountType,
   AccountWithBalance,
@@ -162,6 +163,7 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalInitialMode, setModalInitialMode] = useState<TransactionModalMode>('manual');
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountWithBalance | null>(null);
@@ -428,6 +430,7 @@ export function App() {
         if (data && data.accounts.length > 0) {
           e.preventDefault();
           setEditingTx(null);
+          setModalInitialMode('manual');
           setModalOpen(true);
         }
       } else if (e.key === '/') {
@@ -839,10 +842,30 @@ export function App() {
               title={
                 !hasAccounts
                   ? 'Creá al menos una cuenta primero'
+                  : 'Pegar o subir varias capturas para sumarlas en 1 movimiento'
+              }
+              onClick={() => {
+                setEditingTx(null);
+                setModalInitialMode('capture');
+                setModalOpen(true);
+              }}
+              className="hidden min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-white/12 bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition hover:border-white/25 hover:bg-[var(--bg-surface-elevated)] disabled:cursor-not-allowed disabled:opacity-40 sm:inline-flex"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[var(--filter-ink)]" aria-hidden="true" />
+              <span className="hidden lg:inline">Sumar capturas</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!hasAccounts}
+              title={
+                !hasAccounts
+                  ? 'Creá al menos una cuenta primero'
                   : 'Registrar nuevo movimiento (tecla N)'
               }
               onClick={() => {
                 setEditingTx(null);
+                setModalInitialMode('manual');
                 setModalOpen(true);
               }}
               className="hidden min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl bg-[var(--action-bg)] px-3.5 text-xs font-semibold text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)] disabled:cursor-not-allowed disabled:opacity-40 sm:inline-flex"
@@ -1569,6 +1592,7 @@ export function App() {
             type="button"
             onClick={() => {
               setEditingTx(null);
+              setModalInitialMode('manual');
               setModalOpen(true);
             }}
             className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-xl bg-[var(--action-bg)] px-3 py-2 text-xs font-semibold text-[var(--action-ink)] shadow-lg transition hover:bg-[var(--action-bg-hover)]"
@@ -1631,6 +1655,7 @@ export function App() {
         <TransactionModal
           open={modalOpen}
           editing={editingTx}
+          initialMode={modalInitialMode}
           accounts={data.accounts}
           categories={data.categories}
           tags={data.tags}

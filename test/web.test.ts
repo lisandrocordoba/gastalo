@@ -15,6 +15,11 @@ import {
   buildSummarySubtitles,
   formatFxEquivalent,
 } from '../web/src/utils/dashboardViewModel';
+import {
+  formatBatchConsolidatedDescription,
+  resolveBatchLastDayOfMonth,
+  sumExtractedItemsExact,
+} from '../web/src/utils/batchCapture';
 import { addMonths, defaultCardStatementMonth } from '../web/src/utils/cardDates';
 import {
   formatDateEs,
@@ -734,5 +739,52 @@ describe('FX view-model subtitles and savingsOnly filter', () => {
       savingsOnly: true,
     });
     expect(matched.map((t) => t.id)).toEqual(['inv_1', 'buy_usd']);
+  });
+});
+
+describe('batchCapture frontend helpers', () => {
+  it('sums included items in exact cents without floating-point drift and respects currency', () => {
+    const items = [
+      { amount: 1002.8, currency: 'ARS' as const, included: true },
+      { amount: 861.66, currency: 'ARS' as const, included: true },
+      { amount: 956.69, currency: 'ARS' as const, included: true },
+      { amount: 1887, currency: 'ARS' as const, included: true },
+      { amount: 4000, currency: 'ARS' as const, included: false },
+      { amount: 10, currency: 'USD' as const, included: true },
+    ];
+    expect(sumExtractedItemsExact(items, 'ARS')).toBe(4708.15);
+    expect(sumExtractedItemsExact(items, 'USD')).toBe(10);
+  });
+
+  it('formats consolidated descriptions without duplicating existing count suffixes', () => {
+    expect(formatBatchConsolidatedDescription('Transporte público', 14)).toBe(
+      'Transporte público (14 movs.)'
+    );
+    expect(formatBatchConsolidatedDescription('Transporte público (14 viajes)', 14)).toBe(
+      'Transporte público (14 viajes)'
+    );
+    expect(formatBatchConsolidatedDescription('Viaje único', 1)).toBe('Viaje único');
+    expect(formatBatchConsolidatedDescription('   ', 3)).toBe('Movimientos agrupados (3 movs.)');
+  });
+
+  it('resolves consolidated date to the last day of the corresponding month (28/29/30/31)', () => {
+    expect(
+      resolveBatchLastDayOfMonth(
+        [
+          { date: '2026-11-02', included: true },
+          { date: '2026-11-28', included: true },
+        ],
+        '2026-12-02'
+      )
+    ).toBe('2026-11-30');
+    expect(
+      resolveBatchLastDayOfMonth([{ date: '2026-02-14', included: true }], '2026-03-01')
+    ).toBe('2026-02-28');
+    expect(
+      resolveBatchLastDayOfMonth([{ date: '2028-02-14', included: true }], '2028-03-01')
+    ).toBe('2028-02-29');
+    expect(
+      resolveBatchLastDayOfMonth([{ date: '2026-10-08', included: true }], '2026-11-01')
+    ).toBe('2026-10-31');
   });
 });
