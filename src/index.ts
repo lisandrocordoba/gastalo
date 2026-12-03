@@ -43,6 +43,8 @@ import {
   type AccountInput,
   type AccountPatch,
   type AccountingBasis,
+  type BatchImageInput,
+  type BatchImageMimeType,
   type CategoryInput,
   type CategoryPatch,
   type CategoryType,
@@ -79,6 +81,14 @@ const VALID_TX_TYPES = new Set<TransactionType>([
 ]);
 
 const VALID_CATEGORY_TYPES = new Set<CategoryType>(['expense', 'income', 'both']);
+const VALID_BATCH_IMAGE_MIMES = new Set<BatchImageMimeType>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+const MAX_BATCH_IMAGES = 6;
+const MAX_BATCH_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_BATCH_TOTAL_BYTES = 12 * 1024 * 1024;
 
 function parseYearMonthParam(raw: string | undefined, label: string): string | undefined {
   if (raw === undefined || raw === '') return undefined;
@@ -428,6 +438,76 @@ app.post('/api/transactions/shared', async (c) => {
     source: 'web',
   });
   return c.json(result, 201);
+});
+
+app.post('/api/transactions/extract-batch', async (c) => {
+  if (!c.env.GEMINI_API_KEY || !c.env.GEMINI_API_KEY.trim()) {
+    return c.json({ error: 'GEMINI_API_KEY no está configurada en el servidor' }, 503);
+  }
+
+  const body = await c.req.json<{
+    images?: Array<{ base64?: unknown; mimeType?: unknown }>;
+    hint?: unknown;
+  }>();
+
+  if (!Array.isArray(body.images) || body.images.length === 0) {
+    return c.json({ error: 'Adjuntá al menos una captura de imagen' }, 400);
+  }
+  if (body.images.length > MAX_BATCH_IMAGES) {
+    return c.json({ error: `Se permiten hasta ${MAX_BATCH_IMAGES} capturas por análisis` }, 400);
+  }
+
+  const validImages: BatchImageInput[] = [];
+  let totalEstimatedBytes = 0;
+
+  for (const rawImg of body.images) {
+    const rawMime = typeof rawImg?.mimeType === 'string' ? rawImg.mimeType.trim().toLowerCase() : '';
+    const mimeType = (rawMime === 'image/jpg' ? 'image/jpeg' : rawMime) as BatchImageMimeType;
+    if (!VALID_BATCH_IMAGE_MIMES.has(mimeType)) {
+      return c.json(
+        { error: 'Formato de imagen inválido. Usá PNG, JPG o WEBP.' },
+        400
+      );
+    }
+    const rawB64 = typeof rawImg?.base64 === 'string' ? rawImg.base64.trim() : '';
+    const cleanB64 = rawB64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, '');
+    if (!cleanB64 || !/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
+      return c.json({ error: 'Imagen base64 inválida o vacía' }, 400);
+    }
+    const estimatedBytes = Math.floor((cleanB64.length * 3) / 4);
+    if (estimatedBytes > MAX_BATCH_IMAGE_BYTES) {
+      return c.json({ error: 'Una de las capturas supera el límite de 4 MB' }, 400);
+    }
+    totalEstimatedBytes += estimatedBytes;
+    if (totalEstimatedBytes > MAX_BATCH_TOTAL_BYTES) {
+      return c.json({ error: 'El total de capturas supera el límite de 12 MB' }, 400);
+    }
+    validImages.push({ base64: cleanB64, mimeType });
+  }
+
+  const hint = typeof body.hint === 'string' ? body.hint.trim().slice(0, 240) : undefined;
+  const tz = c.env.TIMEZONE || 'America/Argentina/Buenos_Aires';
+  const today = todayInTimezone(tz);
+  const defaultCurrency = normalizeCurrency(c.env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS';
+
+  const [accounts, categories, tags] = await Promise.all([
+    listAccountsWithBalances(c.env.DB),
+    listCategories(c.env.DB),
+    listTags(c.env.DB),
+  ]);
+
+  const { extractBatchFromImages } = await import('./gemini');
+  const extraction = await extractBatchFromImages(c.env, {
+    images: validImages,
+    hint,
+    accounts,
+    categories,
+    tags,
+    today,
+    defaultCurrency,
+  });
+
+  return c.json({ extraction });
 });
 
 app.patch('/api/transactions/:id', async (c) => {

@@ -302,3 +302,42 @@ export interface BootstrapResponse {
   overdueStatements: OverdueCardAlert[];
   fx?: FxSnapshot;
 }
+
+export type BatchImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+export interface BatchImageInput {
+  base64: string;
+  mimeType: BatchImageMimeType;
+}
+
+export interface ExtractedBatchItem {
+  id: string;
+  image_index: number;
+  date: string | null;
+  time: string | null;
+  merchant: string;
+  detail: string | null;
+  amount: number;
+  currency: SupportedCurrency;
+  kind: 'expense' | 'income' | 'transfer';
+  status: 'approved' | 'rejected' | 'pending';
+  included: boolean;
+  exclude_reason: string | null;
+  is_duplicate: boolean;
+}
+
+export interface BatchExtractionResult {
+  items: ExtractedBatchItem[];
+  suggested_type: 'expense' | 'income';
+  suggested_currency: SupportedCurrency;
+  suggested_account_id: string | null;
+  suggested_category_id: string | null;
+  suggested_description: string;
+  suggested_occurred_at: string;
+  suggested_tags: string[];
+  included_count: number;
+  excluded_count: number;
+  duplicate_count: number;
+  total_amount: number;
+  warnings: string[];
+}

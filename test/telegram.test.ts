@@ -1023,5 +1023,209 @@ describe('Telegram webhook handler integration', () => {
       expect(queryCallInput).toContain('Fibra Internet');
       expect(queryCallInput).toContain('pendiente $ 15.000 (parcial de $ 20.000)');
     });
+
+    it('processes multi-photo /lote batch workflow, toggles items, and saves one consolidated transaction', async () => {
+      const wallet = await createAccount(db, {
+        name: 'Billetera Principal',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 100000,
+        is_default: 1,
+      });
+
+      // 1. User starts batch mode with hint
+      await handleTelegramUpdate(env, {
+        update_id: 501,
+        message: {
+          message_id: 9501,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          text: '/lote transporte noviembre',
+        },
+      });
+      expect(String(tgCalls.at(-1)?.body?.text ?? '')).toContain('Modo lote activo');
+
+      // 2. User sends 2 screenshots (e.g. parallel album webhooks)
+      await Promise.all([
+        handleTelegramUpdate(env, {
+          update_id: 502,
+          message: {
+            message_id: 9502,
+            from: { id: ALLOWED_USER_NUM },
+            chat: { id: ALLOWED_USER_NUM },
+            photo: [{ file_id: 'photo_batch_1', file_size: 40000 }],
+          },
+        }),
+        handleTelegramUpdate(env, {
+          update_id: 503,
+          message: {
+            message_id: 9503,
+            from: { id: ALLOWED_USER_NUM },
+            chat: { id: ALLOWED_USER_NUM },
+            photo: [{ file_id: 'photo_batch_2', file_size: 35000 }],
+          },
+        }),
+      ]);
+
+      // 3. User clicks "Analizar y sumar"
+      tgCalls.length = 0;
+      mockInteractionsCreate.mockResolvedValueOnce({
+        output_text: JSON.stringify({
+          suggested_type: 'expense',
+          suggested_account_id: wallet.id,
+          suggested_category_id: 'transporte',
+          suggested_description: 'Transporte público',
+          suggested_tags: [],
+          items: [
+            {
+              image_index: 0,
+              date: '2026-11-28',
+              time: '08:40',
+              merchant: 'Viaje Colectivo',
+              amount: 861.66,
+              currency: 'ARS',
+              kind: 'expense',
+              status: 'approved',
+              suggested_include: true,
+            },
+            {
+              image_index: 1,
+              date: '2026-11-28',
+              time: '08:40',
+              merchant: 'Viaje Colectivo',
+              amount: 861.66,
+              currency: 'ARS',
+              kind: 'expense',
+              status: 'approved',
+              suggested_include: true,
+            },
+            {
+              image_index: 1,
+              date: '2026-11-16',
+              time: '15:33',
+              merchant: 'Viaje Subte',
+              amount: 1887,
+              currency: 'ARS',
+              kind: 'expense',
+              status: 'approved',
+              suggested_include: true,
+            },
+            {
+              image_index: 1,
+              date: '2026-11-27',
+              time: '20:35',
+              merchant: 'Contacto',
+              amount: 4000,
+              currency: 'ARS',
+              kind: 'transfer',
+              status: 'approved',
+              suggested_include: false,
+              exclude_reason: 'Transferencia a persona',
+            },
+          ],
+        }),
+      });
+
+      await handleTelegramUpdate(env, {
+        update_id: 504,
+        callback_query: {
+          id: 'cb_btan',
+          from: { id: ALLOWED_USER_NUM },
+          message: {
+            message_id: 9510,
+            chat: { id: ALLOWED_USER_NUM },
+          },
+          data: `btan:${ALLOWED_USER_NUM}`,
+        },
+      });
+
+      const previewEdit = tgCalls
+        .filter((c) => c.method === 'editMessageText')
+        .at(-1)?.body;
+      const previewText = String(previewEdit?.text ?? '');
+      // 861.66 + 1887.00 = 2748.66 (duplicate & transfer excluded), date = last day of Nov (2026-11-30)
+      expect(previewText).toContain('$ 2.748,66');
+      expect(previewText).toContain('(2/4 ítems)');
+      expect(previewText).toContain('2026-11-30');
+
+      // Extract draftId from btok:<draftId> button
+      const replyMarkup = previewEdit?.reply_markup as {
+        inline_keyboard?: Array<Array<{ callback_data?: string }>>;
+      };
+      const saveCb = replyMarkup?.inline_keyboard
+        ?.flat()
+        .find((b) => b.callback_data?.startsWith('btok:'))?.callback_data;
+      expect(saveCb).toBeTruthy();
+      const draftId = saveCb!.split(':')[1];
+
+      // 4. User toggles item index 2 (1887) off and back on, then saves
+      await handleTelegramUpdate(env, {
+        update_id: 505,
+        callback_query: {
+          id: 'cb_bttg_off',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 9510, chat: { id: ALLOWED_USER_NUM } },
+          data: `bttg:${draftId}:2`,
+        },
+      });
+      expect(
+        String(tgCalls.filter((c) => c.method === 'editMessageText').at(-1)?.body?.text ?? '')
+      ).toContain('$ 861,66');
+
+      await handleTelegramUpdate(env, {
+        update_id: 506,
+        callback_query: {
+          id: 'cb_bttg_on',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 9510, chat: { id: ALLOWED_USER_NUM } },
+          data: `bttg:${draftId}:2`,
+        },
+      });
+
+      await handleTelegramUpdate(env, {
+        update_id: 507,
+        callback_query: {
+          id: 'cb_btok',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 9510, chat: { id: ALLOWED_USER_NUM } },
+          data: `btok:${draftId}`,
+        },
+      });
+
+      const savedEdit = String(
+        tgCalls.filter((c) => c.method === 'editMessageText').at(-1)?.body?.text ?? ''
+      );
+      expect(savedEdit).toContain('Gasto registrado');
+      expect(savedEdit).toContain('$ 2.748,66');
+
+      const accountsAfter = await listAccountsWithBalances(db);
+      expect(accountsAfter.find((a) => a.id === wallet.id)?.balance).toBe(97251.34);
+    });
+
+    it('accepts a photo directly with /sumar caption and cleans up cleanly on /cancelar', async () => {
+      await handleTelegramUpdate(env, {
+        update_id: 510,
+        message: {
+          message_id: 9520,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          caption: '/sumar rendimientos',
+          photo: [{ file_id: 'photo_direct_1', file_size: 20000 }],
+        },
+      });
+      const ack = String(tgCalls.at(-1)?.body?.text ?? '');
+      expect(ack).toContain('Captura 1/6 agregada al lote');
+
+      await handleTelegramUpdate(env, {
+        update_id: 511,
+        message: {
+          message_id: 9521,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          text: '/cancelar',
+        },
+      });
+      expect(String(tgCalls.at(-1)?.body?.text ?? '')).toContain('Lote cancelado');
+    });
   });
 });

@@ -3,9 +3,12 @@ import {
   SUPPORTED_CURRENCIES,
   type AccountType,
   type AccountWithBalance,
+  type BatchExtractionResult,
+  type BatchImageInput,
   type Category,
   type CategoryType,
   type Env,
+  type ExtractedBatchItem,
   type FutureProjection,
   type ManageOperation,
   type MonthSummary,
@@ -22,6 +25,7 @@ import {
   defaultCardStatementMonth,
   defaultColorForAccountType,
   formatCurrency,
+  getMonthDateRange,
   isValidIsoDate,
   isValidYearMonth,
   normalizeCurrency,
@@ -931,4 +935,570 @@ ${txStr || '(Sin movimientos)'}
   });
 
   return interaction.output_text?.trim() || 'No encontré información suficiente para responder.';
+}
+
+const BATCH_EXTRACT_SCHEMA = {
+  type: 'object',
+  properties: {
+    items: {
+      type: 'array',
+      description:
+        'Lista de TODOS los movimientos individuales visibles en las capturas. NO incluyas encabezados de totales o resúmenes (ej. "13 pagos • $ 11.956,20").',
+      items: {
+        type: 'object',
+        properties: {
+          image_index: {
+            type: 'integer',
+            description: 'Índice 0-based de la captura donde aparece esta fila (0, 1, 2...)',
+          },
+          date: {
+            type: ['string', 'null'],
+            description:
+              'Fecha YYYY-MM-DD del movimiento (inferir el año más reciente <= fecha de hoy si solo muestra día y mes)',
+          },
+          time: {
+            type: ['string', 'null'],
+            description: 'Hora HH:MM en formato 24h si es visible, sino null',
+          },
+          merchant: {
+            type: 'string',
+            description: 'Comercio, concepto o contraparte visible en la fila',
+          },
+          detail: {
+            type: ['string', 'null'],
+            description: 'Subtítulo breve visible (ej. medio de pago o tipo de operación) o null',
+          },
+          amount: {
+            type: 'number',
+            description:
+              'Monto numérico POSITIVO. En formato argentino punto es miles y coma es decimales: "$ 1.002,80" -> 1002.8, "$ 1.887" -> 1887, "$ 861,66" -> 861.66.',
+          },
+          currency: {
+            type: 'string',
+            enum: [...SUPPORTED_CURRENCIES],
+          },
+          kind: {
+            type: 'string',
+            enum: ['expense', 'income', 'transfer'],
+            description:
+              'expense para gastos/pagos/compras, income para ingresos/intereses/rendimientos/reintegros, transfer para transferencias entre personas o cuentas',
+          },
+          status: {
+            type: 'string',
+            enum: ['approved', 'rejected', 'pending'],
+          },
+          suggested_include: {
+            type: 'boolean',
+            description:
+              'false si el movimiento está rechazado/cancelado/devuelto o claramente no pertenece al conjunto/pista (ej. una transferencia a una persona mezclada en un filtro de transporte); true en caso contrario',
+          },
+          exclude_reason: {
+            type: ['string', 'null'],
+            description:
+              'Si suggested_include es false, motivo muy breve en español (ej. "Rechazado", "Transferencia a persona", "No coincide con el filtro"); sino null',
+          },
+        },
+        required: [
+          'image_index',
+          'date',
+          'time',
+          'merchant',
+          'amount',
+          'currency',
+          'kind',
+          'status',
+          'suggested_include',
+        ],
+      },
+    },
+    suggested_type: {
+      type: 'string',
+      enum: ['expense', 'income'],
+    },
+    suggested_account_id: {
+      type: ['string', 'null'],
+      description: 'ID exacto de una cuenta disponible del usuario que mejor coincida, o null',
+    },
+    suggested_category_id: {
+      type: ['string', 'null'],
+      description: 'ID exacto de una categoría disponible del usuario que mejor coincida, o null',
+    },
+    suggested_description: {
+      type: 'string',
+      description:
+        'Descripción corta y limpia para registrar el movimiento agrupado (ej. "Transporte público", "Rendimientos mensuales")',
+    },
+    suggested_tags: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    warnings: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Advertencias breves solo si alguna imagen estaba borrosa o cortada',
+    },
+  },
+  required: ['items', 'suggested_type', 'suggested_description'],
+};
+
+export interface RawExtractedBatchItem {
+  image_index?: unknown;
+  date?: unknown;
+  time?: unknown;
+  merchant?: unknown;
+  detail?: unknown;
+  amount?: unknown;
+  currency?: unknown;
+  kind?: unknown;
+  status?: unknown;
+  suggested_include?: unknown;
+  exclude_reason?: unknown;
+}
+
+export interface RawBatchExtraction {
+  items?: RawExtractedBatchItem[];
+  suggested_type?: unknown;
+  suggested_account_id?: unknown;
+  suggested_category_id?: unknown;
+  suggested_description?: unknown;
+  suggested_tags?: unknown;
+  warnings?: unknown;
+}
+
+function normalizeBatchTime(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(raw.trim());
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return null;
+  }
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function normalizeMerchantForDedup(merchant: string): string {
+  return merchant
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function sumBatchItemsExact(
+  items: Pick<ExtractedBatchItem, 'amount' | 'currency' | 'included'>[],
+  targetCurrency: string
+): number {
+  let totalCents = 0;
+  for (const item of items) {
+    if (!item.included) continue;
+    if (item.currency !== targetCurrency) continue;
+    if (!Number.isFinite(item.amount) || item.amount <= 0) continue;
+    totalCents += Math.round(item.amount * 100);
+  }
+  return totalCents / 100;
+}
+
+/**
+ * Resolves the consolidated transaction date as the last calendar day of the target month
+ * represented by the included items (falling back to all items if none included, or fallbackDate).
+ */
+export function resolveBatchOccurredAt(
+  items: Pick<ExtractedBatchItem, 'date' | 'included'>[],
+  fallbackDate: string
+): string {
+  const included = items.filter((it) => it.included);
+  const source = included.length > 0 ? included : items;
+  const monthCounts = new Map<string, number>();
+
+  for (const it of source) {
+    if (!it.date || !isValidIsoDate(it.date)) continue;
+    const ym = it.date.slice(0, 7);
+    if (!isValidYearMonth(ym)) continue;
+    monthCounts.set(ym, (monthCounts.get(ym) ?? 0) + 1);
+  }
+
+  let bestMonth: string | null = null;
+  let bestCount = -1;
+  for (const [ym, count] of monthCounts.entries()) {
+    if (count > bestCount || (count === bestCount && bestMonth !== null && ym > bestMonth)) {
+      bestMonth = ym;
+      bestCount = count;
+    }
+  }
+
+  if (bestMonth) {
+    return getMonthDateRange(bestMonth).end;
+  }
+  if (isValidIsoDate(fallbackDate)) {
+    return getMonthDateRange(fallbackDate.slice(0, 7)).end;
+  }
+  return fallbackDate;
+}
+
+export function sanitizeBatchExtraction(
+  raw: RawBatchExtraction,
+  params: {
+    accounts: Pick<AccountWithBalance, 'id' | 'type' | 'currency' | 'is_default'>[];
+    categories: (Pick<Category, 'id'> & { type?: CategoryType })[];
+    today: string;
+    defaultCurrency?: string;
+  }
+): BatchExtractionResult {
+  const defaultCurrency: SupportedCurrency =
+    normalizeCurrency(params.defaultCurrency, 'ARS') ?? 'ARS';
+  const accountMap = new Map(params.accounts.map((a) => [a.id, a]));
+  const catMap = new Map(params.categories.map((c) => [c.id, c]));
+
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const prelimItems: Array<{
+    image_index: number;
+    date: string | null;
+    time: string | null;
+    merchant: string;
+    detail: string | null;
+    amount: number;
+    currency: SupportedCurrency;
+    kind: 'expense' | 'income' | 'transfer';
+    status: 'approved' | 'rejected' | 'pending';
+    rawInclude: boolean;
+    rawExcludeReason: string | null;
+  }> = [];
+
+  for (const item of rawItems) {
+    const rawNum =
+      typeof item.amount === 'number'
+        ? item.amount
+        : typeof item.amount === 'string'
+          ? Number(item.amount)
+          : NaN;
+    if (!Number.isFinite(rawNum) || rawNum === 0) continue;
+    const absAmount = Math.round(Math.abs(rawNum) * 100) / 100;
+    if (absAmount <= 0 || absAmount >= 1_000_000_000) continue;
+
+    const imageIndex =
+      typeof item.image_index === 'number' &&
+      Number.isInteger(item.image_index) &&
+      item.image_index >= 0
+        ? item.image_index
+        : 0;
+
+    const date =
+      typeof item.date === 'string' && isValidIsoDate(item.date.trim())
+        ? item.date.trim()
+        : null;
+    const time = normalizeBatchTime(item.time);
+    const merchant =
+      (typeof item.merchant === 'string' ? item.merchant.trim().slice(0, 80) : '') || 'Movimiento';
+    const detail =
+      typeof item.detail === 'string' && item.detail.trim()
+        ? item.detail.trim().slice(0, 80)
+        : null;
+    const currency: SupportedCurrency =
+      (typeof item.currency === 'string' ? normalizeCurrency(item.currency) : null) ??
+      defaultCurrency;
+    const kind: 'expense' | 'income' | 'transfer' =
+      item.kind === 'income' || item.kind === 'transfer' ? item.kind : 'expense';
+    const status: 'approved' | 'rejected' | 'pending' =
+      item.status === 'rejected' || item.status === 'pending' ? item.status : 'approved';
+    const rawInclude = item.suggested_include !== false;
+    const rawExcludeReason =
+      typeof item.exclude_reason === 'string' && item.exclude_reason.trim()
+        ? item.exclude_reason.trim().slice(0, 60)
+        : null;
+
+    prelimItems.push({
+      image_index: imageIndex,
+      date,
+      time,
+      merchant,
+      detail,
+      amount: absAmount,
+      currency,
+      kind,
+      status,
+      rawInclude,
+      rawExcludeReason,
+    });
+  }
+
+  const hasApprovedNonTransfer = prelimItems.some(
+    (it) => it.status !== 'rejected' && (it.kind === 'expense' || it.kind === 'income')
+  );
+
+  const seenTimedKeys = new Set<string>();
+  const seenDayImageIndices = new Map<string, Set<number>>();
+  const items: ExtractedBatchItem[] = [];
+
+  for (let i = 0; i < prelimItems.length; i++) {
+    const it = prelimItems[i];
+    const normMerchant = normalizeMerchantForDedup(it.merchant);
+    const amountCents = Math.round(it.amount * 100);
+
+    let isDuplicate = false;
+    if (it.date && it.time) {
+      const key = `${it.date}|${it.time}|${normMerchant}|${amountCents}|${it.currency}`;
+      if (seenTimedKeys.has(key)) {
+        isDuplicate = true;
+      } else {
+        seenTimedKeys.add(key);
+      }
+    } else if (it.date) {
+      const dayKey = `${it.date}|${normMerchant}|${amountCents}|${it.currency}`;
+      const seenImages = seenDayImageIndices.get(dayKey);
+      if (seenImages && Array.from(seenImages).some((idx) => idx !== it.image_index)) {
+        isDuplicate = true;
+      }
+      if (!seenImages) {
+        seenDayImageIndices.set(dayKey, new Set([it.image_index]));
+      } else {
+        seenImages.add(it.image_index);
+      }
+    }
+
+    let included = true;
+    let excludeReason: string | null = null;
+
+    if (isDuplicate) {
+      included = false;
+      excludeReason = 'Duplicado entre capturas';
+    } else if (it.status === 'rejected') {
+      included = false;
+      excludeReason = 'Rechazado / cancelado';
+    } else if (!it.rawInclude) {
+      included = false;
+      excludeReason = it.rawExcludeReason ?? 'Excluido automáticamente';
+    } else if (it.kind === 'transfer' && hasApprovedNonTransfer) {
+      included = false;
+      excludeReason = it.rawExcludeReason ?? 'Transferencia (distinto al resto)';
+    }
+
+    items.push({
+      id: `item_${i + 1}`,
+      image_index: it.image_index,
+      date: it.date,
+      time: it.time,
+      merchant: it.merchant,
+      detail: it.detail,
+      amount: it.amount,
+      currency: it.currency,
+      kind: it.kind,
+      status: it.status,
+      included,
+      exclude_reason: excludeReason,
+      is_duplicate: isDuplicate,
+    });
+  }
+
+  const includedItems = items.filter((it) => it.included);
+  const incomeCount = includedItems.filter((it) => it.kind === 'income').length;
+  const expenseCount = includedItems.filter((it) => it.kind === 'expense').length;
+  const suggestedType: 'expense' | 'income' =
+    incomeCount > expenseCount
+      ? 'income'
+      : expenseCount > incomeCount
+        ? 'expense'
+        : raw.suggested_type === 'income'
+          ? 'income'
+          : 'expense';
+
+  const currencyCounts = new Map<SupportedCurrency, number>();
+  const currencySource = includedItems.length > 0 ? includedItems : items;
+  for (const it of currencySource) {
+    currencyCounts.set(it.currency, (currencyCounts.get(it.currency) ?? 0) + 1);
+  }
+  let suggestedCurrency: SupportedCurrency = defaultCurrency;
+  let bestCount = -1;
+  for (const [cur, cnt] of currencyCounts.entries()) {
+    if (cnt > bestCount || (cnt === bestCount && cur === defaultCurrency)) {
+      bestCount = cnt;
+      suggestedCurrency = cur;
+    }
+  }
+
+  const warnings: string[] = Array.isArray(raw.warnings)
+    ? raw.warnings
+        .filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+        .map((w) => w.trim().slice(0, 140))
+        .slice(0, 4)
+    : [];
+
+  const hasMixedCurrencies = includedItems.some((it) => it.currency !== suggestedCurrency);
+  if (hasMixedCurrencies) {
+    warnings.push(
+      `Se detectaron ítems en distintas monedas; el total suma únicamente ${suggestedCurrency}.`
+    );
+  }
+
+  let suggestedAccountId: string | null = null;
+  if (typeof raw.suggested_account_id === 'string' && accountMap.has(raw.suggested_account_id)) {
+    const candidate = accountMap.get(raw.suggested_account_id)!;
+    if (candidate.currency === suggestedCurrency) {
+      suggestedAccountId = candidate.id;
+    }
+  }
+  if (!suggestedAccountId && params.accounts.length > 0) {
+    suggestedAccountId =
+      pickDefaultLiquidAccount(params.accounts, suggestedCurrency)?.id ?? params.accounts[0].id;
+  }
+
+  let suggestedCategoryId: string | null = null;
+  if (typeof raw.suggested_category_id === 'string' && catMap.has(raw.suggested_category_id)) {
+    const cat = catMap.get(raw.suggested_category_id)!;
+    if (!cat.type || cat.type === suggestedType || cat.type === 'both') {
+      suggestedCategoryId = cat.id;
+    }
+  }
+  if (!suggestedCategoryId) {
+    const fallbackId = suggestedType === 'income' ? 'otros_ingresos' : 'otros';
+    if (catMap.has(fallbackId)) {
+      suggestedCategoryId = fallbackId;
+    } else {
+      const firstCompat = params.categories.find(
+        (c) => !c.type || c.type === suggestedType || c.type === 'both'
+      );
+      suggestedCategoryId = firstCompat?.id ?? params.categories[0]?.id ?? null;
+    }
+  }
+
+  const suggestedOccurredAt = resolveBatchOccurredAt(items, params.today);
+
+  const rawDesc =
+    typeof raw.suggested_description === 'string' ? raw.suggested_description.trim().slice(0, 100) : '';
+  const suggestedDescription =
+    rawDesc || (suggestedType === 'income' ? 'Ingresos agrupados' : 'Gastos agrupados');
+
+  const suggestedTags = Array.isArray(raw.suggested_tags)
+    ? Array.from(new Set(raw.suggested_tags.map((t) => slugifyTag(String(t))).filter(Boolean)))
+    : [];
+
+  const totalAmount = sumBatchItemsExact(items, suggestedCurrency);
+  const includedCount = includedItems.length;
+  const duplicateCount = items.filter((it) => it.is_duplicate).length;
+  const excludedCount = items.length - includedCount;
+
+  return {
+    items,
+    suggested_type: suggestedType,
+    suggested_currency: suggestedCurrency,
+    suggested_account_id: suggestedAccountId,
+    suggested_category_id: suggestedCategoryId,
+    suggested_description: suggestedDescription,
+    suggested_occurred_at: suggestedOccurredAt,
+    suggested_tags: suggestedTags,
+    included_count: includedCount,
+    excluded_count: excludedCount,
+    duplicate_count: duplicateCount,
+    total_amount: totalAmount,
+    warnings,
+  };
+}
+
+export async function extractBatchFromImages(
+  env: Env,
+  params: {
+    images: BatchImageInput[];
+    hint?: string;
+    accounts: AccountWithBalance[];
+    categories: Category[];
+    tags: Tag[];
+    today: string;
+    defaultCurrency?: string;
+  }
+): Promise<BatchExtractionResult> {
+  const ai = await createGenAIClient(env.GEMINI_API_KEY);
+  const defaultCurrency = normalizeCurrency(params.defaultCurrency ?? env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS';
+
+  const accountList =
+    params.accounts.length > 0
+      ? params.accounts
+          .map((a) => `- ${a.id}: ${a.name} (${a.type}, ${a.currency}${a.is_default ? ', PRINCIPAL' : ''})`)
+          .join('\n')
+      : '(Sin cuentas)';
+
+  const categoryList =
+    params.categories.length > 0
+      ? params.categories.map((c) => `- ${c.id}: ${c.name} (${c.type})`).join('\n')
+      : '(Sin categorías)';
+
+  const tagList =
+    params.tags.length > 0 ? params.tags.map((t) => `#${t.id}`).join(', ') : '(Sin etiquetas)';
+
+  const systemInstruction = `Sos un extractor financiero de alta precisión (español rioplatense).
+Vas a recibir entre 1 y 6 capturas de pantalla de actividad bancaria, billetera virtual, tarjeta o comprobantes.
+Tu tarea es extraer CADA movimiento individual visible para luego sumarlos de forma exacta en código.
+
+Fecha de hoy (${env.TIMEZONE || 'America/Argentina/Buenos_Aires'}): ${params.today}
+Moneda por defecto: ${defaultCurrency}
+
+CUENTAS DISPONIBLES (elegí el ID más probable para suggested_account_id):
+${accountList}
+
+CATEGORÍAS DISPONIBLES (elegí el ID más probable para suggested_category_id):
+${categoryList}
+
+ETIQUETAS DISPONIBLES: ${tagList}
+
+REGLAS CRÍTICAS DE EXTRACCIÓN:
+1. Extraé CADA fila individual de movimiento en cada imagen indicando su image_index exacto (0, 1, 2...).
+2. NUNCA extraigas encabezados de resumen o contadores superiores (ej. "13 pagos • $ 11.956,20" o "2 resultados"). Solo filas individuales.
+3. Si dos imágenes se solapan parcialmente por scroll, extraé igualmente las filas visibles en cada imagen con su fecha, hora y image_index; el sistema deduplica automáticamente.
+4. FORMATO NUMÉRICO ARGENTINO / LATAM:
+   - El punto "." es separador de miles y la coma "," es separador decimal.
+   - Ejemplos: "$ 1.002,80" -> 1002.8, "$ 861,66" -> 861.66, "$ 1.887" -> 1887, "$ 4.000" -> 4000, "US$ 12,50" -> 12.5.
+   - amount SIEMPRE debe ser un número positivo.
+5. FECHAS:
+   - Si una sección muestra un encabezado de fecha (ej. "18 de noviembre") con varias filas debajo, todas esas filas heredan esa fecha.
+   - Si no aparece el año, inferí el año más reciente tal que la fecha sea <= ${params.today}.
+6. FALSOS POSITIVOS Y ESTADOS:
+   - Si un movimiento dice Rechazado / Cancelado / Devuelto -> status: "rejected", suggested_include: false, exclude_reason: "Rechazado".
+   - Si un movimiento es una transferencia a una persona o claramente ajeno al resto de los consumos / pista del usuario (ej. una transferencia enviada que apareció en una búsqueda por palabra clave junto a pagos de transporte) -> kind: "transfer", suggested_include: false, exclude_reason breve (ej. "Transferencia a persona").
+7. suggested_description: proponé un título corto y claro para el movimiento consolidado (ej. "Transporte público", "Intereses mensuales", sin incluir el monto ni contar manualmente).`;
+
+  const inputContent: Array<Record<string, unknown>> = [
+    {
+      type: 'text',
+      text: params.hint?.trim()
+        ? `Analizá estas ${params.images.length} capturas y extraé cada movimiento individual. Pista del usuario: "${params.hint.trim()}".`
+        : `Analizá estas ${params.images.length} capturas y extraé cada movimiento individual para sumarlos.`,
+    },
+  ];
+
+  params.images.forEach((img, idx) => {
+    inputContent.push({ type: 'text', text: `Imagen ${idx}:` });
+    inputContent.push({
+      type: 'image',
+      data: img.base64,
+      mime_type: img.mimeType,
+    });
+  });
+
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    store: false,
+    generation_config: { thinking_level: 'minimal' },
+    system_instruction: systemInstruction,
+    input: inputContent as never,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: BATCH_EXTRACT_SCHEMA,
+    },
+  });
+
+  const rawText = interaction.output_text ?? '{}';
+  let parsed: RawBatchExtraction;
+  try {
+    parsed = JSON.parse(rawText) as RawBatchExtraction;
+  } catch {
+    throw new Error('No se pudo interpretar la respuesta de la IA al analizar las capturas.');
+  }
+
+  return sanitizeBatchExtraction(parsed, {
+    accounts: params.accounts,
+    categories: params.categories,
+    today: params.today,
+    defaultCurrency,
+  });
 }

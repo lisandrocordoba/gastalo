@@ -1,5 +1,7 @@
 import type {
   AccountWithBalance,
+  BatchImageInput,
+  BatchImageMimeType,
   Category,
   Env,
   OverdueCardAlert,
@@ -30,7 +32,22 @@ import {
   updateTransaction,
 } from './db';
 import { fxSnapshotToRates, resolveFxSnapshot } from './fx';
-import { answerFinancialQuery, parseMessageWithGemini } from './gemini';
+import { answerFinancialQuery, extractBatchFromImages, parseMessageWithGemini } from './gemini';
+import {
+  MAX_TELEGRAM_BATCH_PHOTOS,
+  addTelegramBatchPhoto,
+  clearTelegramBatchSession,
+  deleteTelegramBatchDraft,
+  formatTelegramBatchPreviewHtml,
+  getActiveTelegramBatch,
+  getTelegramBatchDraft,
+  listTelegramBatchPhotos,
+  saveTelegramBatchDraft,
+  startTelegramBatch,
+  toggleTelegramBatchDraftItem,
+  updateTelegramBatchHint,
+  type TelegramBatchDraft,
+} from './telegramBatch';
 import {
   addMonths,
   arrayBufferToBase64,
@@ -439,12 +456,195 @@ function formatOverdueAlertsLines(alerts: OverdueCardAlert[]): string[] {
   return lines;
 }
 
+function batchQueueKeyboard(chatId: number, photoCount: number): InlineButton[][] {
+  const rows: InlineButton[][] = [];
+  if (photoCount > 0) {
+    rows.push([
+      {
+        text: `🧮 Analizar y sumar (${photoCount} ${photoCount === 1 ? 'foto' : 'fotos'})`,
+        callback_data: `btan:${chatId}`,
+      },
+    ]);
+  }
+  rows.push([{ text: '❌ Cancelar lote', callback_data: 'btcx:active' }]);
+  return rows;
+}
+
+function batchPreviewKeyboard(draft: TelegramBatchDraft): InlineButton[][] {
+  const ex = draft.extraction;
+  const rows: InlineButton[][] = [];
+  if (ex.total_amount > 0 && ex.included_count > 0) {
+    rows.push([
+      {
+        text: `✅ Guardar (${formatCurrency(ex.total_amount, ex.suggested_currency)})`,
+        callback_data: `btok:${draft.id}`,
+      },
+    ]);
+  }
+  if (ex.items.length > 0) {
+    rows.push([{ text: '✏️ Quitar / incluir ítems', callback_data: `btit:${draft.id}` }]);
+  }
+  rows.push([{ text: '❌ Cancelar', callback_data: `btcn:${draft.id}` }]);
+  return rows;
+}
+
+function batchItemsToggleKeyboard(draft: TelegramBatchDraft): InlineButton[][] {
+  const buttons: InlineButton[] = [];
+  const limit = Math.min(draft.extraction.items.length, 30);
+  for (let i = 0; i < limit; i++) {
+    const it = draft.extraction.items[i];
+    const mark = it.included ? '✅' : '⬜';
+    buttons.push({
+      text: `${mark} ${i + 1} · ${formatCurrency(it.amount, it.currency)}`,
+      callback_data: `bttg:${draft.id}:${i}`,
+    });
+  }
+  const rows: InlineButton[][] = [];
+  for (let i = 0; i < buttons.length; i += 2) {
+    rows.push(buttons.slice(i, i + 2));
+  }
+  rows.push([{ text: '⬅️ Volver al resumen', callback_data: `btbk:${draft.id}` }]);
+  return rows;
+}
+
+function pickEligibleTelegramPhoto(photos: TelegramPhotoSize[]): TelegramPhotoSize | null {
+  const eligible = photos.filter((p) => !p.file_size || p.file_size <= MAX_MEDIA_BYTES);
+  return eligible.length > 0 ? eligible[eligible.length - 1] : null;
+}
+
+async function analyzeTelegramBatch(
+  env: Env,
+  chatId: number,
+  editMessageId?: number
+): Promise<void> {
+  const [session, queuedPhotos] = await Promise.all([
+    getActiveTelegramBatch(env.DB, chatId),
+    listTelegramBatchPhotos(env.DB, chatId),
+  ]);
+
+  if (queuedPhotos.length === 0) {
+    const emptyMsg =
+      '📸 Todavía no enviaste capturas en este lote. Mandá entre 1 y 6 fotos o escribí <code>/cancelar</code>.';
+    if (editMessageId) {
+      await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, editMessageId, emptyMsg, batchQueueKeyboard(chatId, 0));
+    } else {
+      await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, emptyMsg, batchQueueKeyboard(chatId, 0));
+    }
+    return;
+  }
+
+  const [accounts, categories, tags] = await Promise.all([
+    listAccountsWithBalances(env.DB),
+    listCategories(env.DB),
+    listTags(env.DB),
+  ]);
+  if (accounts.length === 0) {
+    await clearTelegramBatchSession(env.DB, chatId);
+    await sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      '🏦 Primero creá al menos una cuenta para poder registrar el lote.'
+    );
+    return;
+  }
+
+  await sendChatAction(env.TELEGRAM_BOT_TOKEN, chatId, 'typing');
+  if (editMessageId) {
+    await editMessageText(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      editMessageId,
+      `⏳ <i>Analizando ${queuedPhotos.length} ${queuedPhotos.length === 1 ? 'captura' : 'capturas'} con IA...</i>`
+    );
+  }
+
+  const downloaded = await Promise.all(
+    queuedPhotos.slice(0, MAX_TELEGRAM_BATCH_PHOTOS).map(async (p): Promise<BatchImageInput> => {
+      const file = await downloadTelegramFile(env.TELEGRAM_BOT_TOKEN, p.file_id);
+      const ext = file.filePath.split('.').pop()?.toLowerCase();
+      const mimeType: BatchImageMimeType =
+        ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      return { base64: file.base64, mimeType };
+    })
+  );
+
+  const hintParts: string[] = [];
+  if (session?.hint) hintParts.push(session.hint);
+  for (const p of queuedPhotos) {
+    if (p.caption && !hintParts.includes(p.caption)) {
+      hintParts.push(p.caption);
+    }
+  }
+  const combinedHint = hintParts.join(' · ').slice(0, 240) || undefined;
+
+  const tz = env.TIMEZONE || 'America/Argentina/Buenos_Aires';
+  const today = todayInTimezone(tz);
+  const defaultCurrency = normalizeCurrency(env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS';
+
+  const extraction = await extractBatchFromImages(env, {
+    images: downloaded,
+    hint: combinedHint,
+    accounts,
+    categories,
+    tags,
+    today,
+    defaultCurrency,
+  });
+
+  await clearTelegramBatchSession(env.DB, chatId);
+
+  if (extraction.items.length === 0) {
+    const noItemsMsg =
+      '🤔 No detecté movimientos en las capturas enviadas. Probá con capturas más nítidas usando <code>/lote</code>.';
+    if (editMessageId) {
+      await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, editMessageId, noItemsMsg);
+    } else {
+      await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, noItemsMsg);
+    }
+    return;
+  }
+
+  const draft = await saveTelegramBatchDraft(env.DB, chatId, downloaded.length, extraction);
+  const previewText = formatTelegramBatchPreviewHtml(draft, accounts, categories);
+  const keyboard = batchPreviewKeyboard(draft);
+
+  if (editMessageId) {
+    await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, editMessageId, previewText, keyboard);
+  } else {
+    await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, previewText, keyboard);
+  }
+}
+
 async function handleCommand(env: Env, chatId: number, command: string): Promise<void> {
   const tz = env.TIMEZONE || 'America/Argentina/Buenos_Aires';
   const defaultCurrency = normalizeCurrency(env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS';
   const parts = command.trim().split(/\s+/);
   const cmd = parts[0].toLowerCase().replace(/@\w+$/, '');
   const arg = parts[1]?.trim() ?? '';
+
+  if (cmd === '/lote' || cmd === '/sumar') {
+    const hint = command.trim().replace(/^\/\S+\s*/, '').trim();
+    await startTelegramBatch(env.DB, chatId, hint);
+    const hintLine = hint ? `\n📝 <b>Pista:</b> ${escapeHtml(hint)}` : '';
+    await sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `📸 <b>Modo lote activo</b>${hintLine}\n\nEnviá entre 1 y ${MAX_TELEGRAM_BATCH_PHOTOS} capturas (de a una o en álbum). Cuando termines, tocá <b>Analizar y sumar</b> o escribí <code>/listo</code>.`,
+      batchQueueKeyboard(chatId, 0)
+    );
+    return;
+  }
+
+  if (cmd === '/listo' || cmd === '/analizar') {
+    await analyzeTelegramBatch(env, chatId);
+    return;
+  }
+
+  if (cmd === '/cancelar') {
+    await clearTelegramBatchSession(env.DB, chatId);
+    await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, '❌ Lote cancelado.');
+    return;
+  }
 
   if (cmd === '/start' || cmd === '/ayuda' || cmd === '/help') {
     const text = [
@@ -463,6 +663,7 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
       '• <b>Consultas (mes actual o pasado):</b> <i>"¿Cuánto gasté este mes?"</i>, <i>"¿Cómo me fue el mes pasado?"</i>',
       '',
       '<b>Comandos útiles:</b>',
+      '/lote [pista] — Sumar múltiples capturas en 1 movimiento (alias /sumar)',
       '/cuentas — Ver y gestionar cuentas y tarjetas',
       '/fijos — Listar gastos fijos y suscripciones activas',
       '/resumen [YYYY-MM] — Resumen del mes actual o indicado',
@@ -778,6 +979,149 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
   const [action, txId, param] = data.split(':');
   if (!txId) {
     await answerCallbackQuery(token, cb.id);
+    return;
+  }
+
+  if (action === 'btcx') {
+    await clearTelegramBatchSession(env.DB, msg.chat.id);
+    await editMessageText(token, msg.chat.id, msg.message_id, '❌ <i>Lote cancelado.</i>');
+    await answerCallbackQuery(token, cb.id, 'Cancelado');
+    return;
+  }
+
+  if (action === 'btan') {
+    await answerCallbackQuery(token, cb.id, 'Analizando capturas...');
+    await analyzeTelegramBatch(env, msg.chat.id, msg.message_id);
+    return;
+  }
+
+  if (action === 'btcn') {
+    await deleteTelegramBatchDraft(env.DB, txId);
+    await editMessageText(token, msg.chat.id, msg.message_id, '❌ <i>Resumen descartado.</i>');
+    await answerCallbackQuery(token, cb.id, 'Descartado');
+    return;
+  }
+
+  if (action === 'btbk') {
+    const draft = await getTelegramBatchDraft(env.DB, txId, msg.chat.id);
+    if (!draft) {
+      await answerCallbackQuery(token, cb.id, 'El borrador expiró');
+      return;
+    }
+    const [accounts, categories] = await Promise.all([
+      listAccountsWithBalances(env.DB),
+      listCategories(env.DB),
+    ]);
+    await editMessageText(
+      token,
+      msg.chat.id,
+      msg.message_id,
+      formatTelegramBatchPreviewHtml(draft, accounts, categories),
+      batchPreviewKeyboard(draft)
+    );
+    await answerCallbackQuery(token, cb.id);
+    return;
+  }
+
+  if (action === 'btit') {
+    const draft = await getTelegramBatchDraft(env.DB, txId, msg.chat.id);
+    if (!draft) {
+      await answerCallbackQuery(token, cb.id, 'El borrador expiró');
+      return;
+    }
+    const ex = draft.extraction;
+    await editMessageText(
+      token,
+      msg.chat.id,
+      msg.message_id,
+      `✏️ <b>Tocá un ítem para incluirlo o quitarlo</b>\n• <b>Total actual:</b> ${formatCurrency(ex.total_amount, ex.suggested_currency)} (${ex.included_count}/${ex.items.length})`,
+      batchItemsToggleKeyboard(draft)
+    );
+    await answerCallbackQuery(token, cb.id);
+    return;
+  }
+
+  if (action === 'bttg' && param !== undefined) {
+    const idx = Number(param);
+    const updated = Number.isInteger(idx)
+      ? await toggleTelegramBatchDraftItem(env.DB, txId, msg.chat.id, idx)
+      : null;
+    if (!updated) {
+      await answerCallbackQuery(token, cb.id, 'El borrador expiró');
+      return;
+    }
+    const ex = updated.extraction;
+    await editMessageText(
+      token,
+      msg.chat.id,
+      msg.message_id,
+      `✏️ <b>Tocá un ítem para incluirlo o quitarlo</b>\n• <b>Total actual:</b> ${formatCurrency(ex.total_amount, ex.suggested_currency)} (${ex.included_count}/${ex.items.length})`,
+      batchItemsToggleKeyboard(updated)
+    );
+    await answerCallbackQuery(
+      token,
+      cb.id,
+      `Total: ${formatCurrency(ex.total_amount, ex.suggested_currency)}`
+    );
+    return;
+  }
+
+  if (action === 'btok') {
+    const draft = await getTelegramBatchDraft(env.DB, txId, msg.chat.id);
+    if (!draft) {
+      await answerCallbackQuery(token, cb.id, 'El borrador expiró');
+      return;
+    }
+    const ex = draft.extraction;
+    if (ex.total_amount <= 0 || ex.included_count === 0) {
+      await answerCallbackQuery(token, cb.id, 'No hay ítems seleccionados');
+      return;
+    }
+    const [accounts, categories] = await Promise.all([
+      listAccountsWithBalances(env.DB),
+      listCategories(env.DB),
+    ]);
+    const accountId =
+      ex.suggested_account_id && accounts.some((a) => a.id === ex.suggested_account_id)
+        ? ex.suggested_account_id
+        : accounts[0]?.id;
+    if (!accountId) {
+      await answerCallbackQuery(token, cb.id, 'No hay cuentas configuradas');
+      return;
+    }
+    const chosenAcc = accounts.find((a) => a.id === accountId)!;
+    const includedSummary = ex.items
+      .filter((it) => it.included)
+      .map((it) => `${it.date ?? ''} ${it.merchant} ${it.amount}`)
+      .join(' | ')
+      .slice(0, 600);
+    const created = await createTransaction(env.DB, {
+      type: ex.suggested_type,
+      amount: ex.total_amount,
+      currency: chosenAcc.currency,
+      account_id: accountId,
+      category_id: ex.suggested_category_id,
+      description: `${ex.suggested_description} (${ex.included_count} movs.)`.slice(0, 140),
+      occurred_at: ex.suggested_occurred_at,
+      source: 'telegram_batch',
+      raw_input: includedSummary || null,
+      tags: ex.suggested_tags,
+    });
+    await deleteTelegramBatchDraft(env.DB, txId);
+    const updatedAccounts = await listAccountsWithBalances(env.DB);
+    await editMessageText(
+      token,
+      msg.chat.id,
+      msg.message_id,
+      formatTransactionMessage(
+        created,
+        updatedAccounts,
+        categories,
+        `🧮 <i>Agrupado desde ${draft.photo_count} ${draft.photo_count === 1 ? 'captura' : 'capturas'} (${ex.included_count} ítems)</i>`
+      ),
+      mainTxKeyboard(created, updatedAccounts)
+    );
+    await answerCallbackQuery(token, cb.id, 'Movimiento guardado');
     return;
   }
 
@@ -1099,8 +1443,81 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
     const text = message.text?.trim() ?? message.caption?.trim() ?? '';
 
     if (text.startsWith('/')) {
+      const cmdToken = text.split(/\s+/)[0].toLowerCase().replace(/@\w+$/, '');
+      if ((cmdToken === '/lote' || cmdToken === '/sumar') && message.photo && message.photo.length > 0) {
+        const largest = pickEligibleTelegramPhoto(message.photo);
+        if (!largest) {
+          await sendMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            chatId,
+            '⚠️ La imagen supera el límite de 4 MB. Probá enviando una foto más liviana.'
+          );
+          return;
+        }
+        const hint = text.replace(/^\/\S+\s*/, '').trim();
+        await startTelegramBatch(env.DB, chatId, hint);
+        const { count } = await addTelegramBatchPhoto(env.DB, chatId, {
+          message_id: message.message_id,
+          file_id: largest.file_id,
+          caption: hint || undefined,
+        });
+        await sendMessage(
+          env.TELEGRAM_BOT_TOKEN,
+          chatId,
+          `📸 Captura ${count}/${MAX_TELEGRAM_BATCH_PHOTOS} agregada al lote. Mandá más fotos o tocá <b>Analizar y sumar</b>.`,
+          batchQueueKeyboard(chatId, count)
+        );
+        return;
+      }
       await handleCommand(env, chatId, text);
       return;
+    }
+
+    const activeBatch = await getActiveTelegramBatch(env.DB, chatId);
+    if (activeBatch) {
+      if (message.photo && message.photo.length > 0) {
+        const largest = pickEligibleTelegramPhoto(message.photo);
+        if (!largest) {
+          await sendMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            chatId,
+            '⚠️ La imagen supera el límite de 4 MB. Probá enviando una foto más liviana.'
+          );
+          return;
+        }
+        const res = await addTelegramBatchPhoto(env.DB, chatId, {
+          message_id: message.message_id,
+          file_id: largest.file_id,
+          caption: message.caption?.trim() || undefined,
+        });
+        if (res.limitReached) {
+          await sendMessage(
+            env.TELEGRAM_BOT_TOKEN,
+            chatId,
+            `⚠️ Ya alcanzaste el máximo de ${MAX_TELEGRAM_BATCH_PHOTOS} capturas en el lote. Tocá <b>Analizar y sumar</b> para procesarlas.`,
+            batchQueueKeyboard(chatId, res.count)
+          );
+          return;
+        }
+        await sendMessage(
+          env.TELEGRAM_BOT_TOKEN,
+          chatId,
+          `📸 Captura ${res.count}/${MAX_TELEGRAM_BATCH_PHOTOS} agregada al lote.`,
+          batchQueueKeyboard(chatId, res.count)
+        );
+        return;
+      }
+      if (text && !message.voice && !message.audio) {
+        await updateTelegramBatchHint(env.DB, chatId, text);
+        const photos = await listTelegramBatchPhotos(env.DB, chatId);
+        await sendMessage(
+          env.TELEGRAM_BOT_TOKEN,
+          chatId,
+          `📝 Pista del lote actualizada: <i>${escapeHtml(text)}</i> (${photos.length} ${photos.length === 1 ? 'foto' : 'fotos'} en cola).`,
+          batchQueueKeyboard(chatId, photos.length)
+        );
+        return;
+      }
     }
 
     if (message.message_id) {

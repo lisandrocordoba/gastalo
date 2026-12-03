@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Plus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
   formatMoney,
   type CreateSharedPurchasePayload,
@@ -12,14 +12,23 @@ import type {
   Transaction,
   TransactionType,
 } from '../types';
+import {
+  MAX_BATCH_CAPTURES,
+  type LocalCaptureFile,
+} from '../utils/batchCapture';
+import { prepareCaptureFile } from '../utils/captureUpload';
 import { defaultCardStatementMonth } from '../utils/cardDates';
 import { formatMonthEs } from '../utils/format';
+import { BatchCapturePanel, type BatchManualPrefill } from './BatchCapturePanel';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Modal } from './Modal';
+
+export type TransactionModalMode = 'manual' | 'capture';
 
 interface Props {
   open: boolean;
   editing: Transaction | null;
+  initialMode?: TransactionModalMode;
   accounts: AccountWithBalance[];
   categories: Category[];
   tags: Tag[];
@@ -102,6 +111,7 @@ function pickPreferredTransferTarget(
 export function TransactionModal({
   open,
   editing,
+  initialMode = 'manual',
   accounts,
   categories,
   tags,
@@ -113,6 +123,14 @@ export function TransactionModal({
   onSubmitShared,
   onDelete,
 }: Props) {
+  const [mode, setMode] = useState<TransactionModalMode>('manual');
+  const [captures, setCaptures] = useState<LocalCaptureFile[]>([]);
+  const [captureError, setCaptureError] = useState('');
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [hasCaptureExtraction, setHasCaptureExtraction] = useState(false);
+  const capturesRef = useRef<LocalCaptureFile[]>([]);
+  capturesRef.current = captures;
+
   const [type, setType] = useState<TransactionType>('expense');
   const [amount, setAmount] = useState('');
   const [currency, setCurrency] = useState('ARS');
@@ -308,7 +326,103 @@ export function TransactionModal({
         sharedAmount: '',
       });
     }
-  }, [open, editing, accounts, categories, defaultDate]);
+    setMode(editing ? 'manual' : initialMode);
+    setCaptureError('');
+    setCaptureBusy(false);
+    setHasCaptureExtraction(false);
+    setCaptures((prev) => {
+      prev.forEach((c) => URL.revokeObjectURL(c.previewUrl));
+      return [];
+    });
+  }, [open, editing, initialMode, accounts, categories, defaultDate]);
+
+  useEffect(() => {
+    return () => {
+      capturesRef.current.forEach((c) => URL.revokeObjectURL(c.previewUrl));
+    };
+  }, []);
+
+  const handleAddCaptureFiles = useCallback(async (files: File[] | Blob[]) => {
+    if (files.length === 0) return;
+    setCaptureError('');
+    const remaining = MAX_BATCH_CAPTURES - capturesRef.current.length;
+    if (remaining <= 0) {
+      setCaptureError(`Ya cargaste el máximo de ${MAX_BATCH_CAPTURES} capturas.`);
+      return;
+    }
+    const slice = files.slice(0, remaining);
+    const prepared: LocalCaptureFile[] = [];
+    for (const file of slice) {
+      try {
+        prepared.push(await prepareCaptureFile(file));
+      } catch (err) {
+        setCaptureError(err instanceof Error ? err.message : 'No se pudo cargar una captura.');
+      }
+    }
+    if (prepared.length > 0) {
+      setCaptures((prev) => [...prev, ...prepared].slice(0, MAX_BATCH_CAPTURES));
+    }
+    if (files.length > remaining) {
+      setCaptureError(`Se agregaron ${slice.length} capturas (límite máximo: ${MAX_BATCH_CAPTURES}).`);
+    }
+  }, []);
+
+  const handleRemoveCapture = useCallback((id: string) => {
+    setCaptureError('');
+    setCaptures((prev) => {
+      const target = prev.find((c) => c.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((c) => c.id !== id);
+    });
+  }, []);
+
+  const handleClearCaptures = useCallback(() => {
+    setCaptureError('');
+    setCaptures((prev) => {
+      prev.forEach((c) => URL.revokeObjectURL(c.previewUrl));
+      return [];
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!open || editing) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageBlobs: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind === 'file' && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) imageBlobs.push(f);
+        }
+      }
+      if (imageBlobs.length === 0) return;
+      e.preventDefault();
+      setMode('capture');
+      void handleAddCaptureFiles(imageBlobs);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [open, editing, handleAddCaptureFiles]);
+
+  const handleApplyBatchToManual = (prefill: BatchManualPrefill) => {
+    setType(prefill.type);
+    setAmount(String(prefill.amount));
+    const acc = accounts.find((a) => a.id === prefill.accountId);
+    if (acc) {
+      setAccountId(acc.id);
+      setCurrency(acc.currency);
+    }
+    setCategoryId(prefill.categoryId);
+    setDescription(prefill.description);
+    setOccurredAt(prefill.occurredAt || defaultDate);
+    setSelectedTags(prefill.tags);
+    if (prefill.tags.length > 0) {
+      setShowAdvanced(true);
+    }
+    setMode('manual');
+  };
 
   const currentDraft = serializeDraft({
     type,
@@ -327,10 +441,14 @@ export function TransactionModal({
     isShared,
     sharedAmount,
   });
-  const isDirty = open && initialDraftRef.current !== '' && currentDraft !== initialDraftRef.current;
+  const isDirty =
+    open &&
+    ((initialDraftRef.current !== '' && currentDraft !== initialDraftRef.current) ||
+      captures.length > 0 ||
+      hasCaptureExtraction);
 
   const requestClose = () => {
-    if (saving || deleting) return;
+    if (saving || deleting || captureBusy) return;
     if (isDirty && !confirmDiscard) {
       setConfirmDiscard(true);
       window.requestAnimationFrame(() => keepEditingBtnRef.current?.focus());
@@ -586,8 +704,99 @@ export function TransactionModal({
       <Modal
         open={open}
         onClose={requestClose}
-        title={editing ? 'Editar movimiento' : 'Nuevo movimiento'}
+        title={
+          editing
+            ? 'Editar movimiento'
+            : mode === 'capture'
+              ? 'Sumar capturas (IA)'
+              : 'Nuevo movimiento'
+        }
+        maxWidthClass={!editing && mode === 'capture' ? 'max-w-xl' : undefined}
       >
+        {!editing && (
+          <div
+            role="tablist"
+            aria-label="Modo de carga"
+            className="mb-3.5 grid grid-cols-2 gap-1 rounded-xl bg-[#0b0d10] p-1 text-xs font-medium"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'manual'}
+              onClick={() => setMode('manual')}
+              className={`min-h-[36px] rounded-lg px-2 py-1.5 transition ${
+                mode === 'manual'
+                  ? 'bg-[var(--bg-surface-elevated)] font-semibold text-[var(--text-primary)] ring-1 ring-white/15'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Carga manual
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'capture'}
+              onClick={() => setMode('capture')}
+              className={`inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 transition ${
+                mode === 'capture'
+                  ? 'bg-[var(--bg-surface-elevated)] font-semibold text-[var(--text-primary)] ring-1 ring-white/15'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[var(--filter-ink)]" aria-hidden="true" />
+              Sumar capturas (IA)
+            </button>
+          </div>
+        )}
+
+        {!editing && mode === 'capture' && confirmDiscard && (
+          <div
+            role="alert"
+            className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-400/12 px-3 py-2 text-xs text-[#fbbf24]"
+          >
+            <span>Tenés capturas sin guardar. ¿Descartarlas?</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                ref={keepEditingBtnRef}
+                type="button"
+                onClick={() => setConfirmDiscard(false)}
+                className="min-h-[34px] rounded-lg border border-white/15 bg-[#111419] px-2.5 py-1 text-xs font-medium text-[#f3f5f8] hover:bg-[#171b22]"
+              >
+                Seguir acá
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDiscard(false);
+                  onClose();
+                }}
+                className="min-h-[34px] rounded-lg bg-[#dc2626] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#ef4444]"
+              >
+                Descartar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!editing && mode === 'capture' ? (
+          <BatchCapturePanel
+            accounts={accounts}
+            categories={categories}
+            tags={tags}
+            defaultDate={defaultDate}
+            captures={captures}
+            captureError={captureError}
+            onAddFiles={handleAddCaptureFiles}
+            onRemoveCapture={handleRemoveCapture}
+            onClearCaptures={handleClearCaptures}
+            onSaveConsolidated={async (payload) => {
+              await onSubmit(payload);
+            }}
+            onApplyToManualForm={handleApplyBatchToManual}
+            onBusyChange={setCaptureBusy}
+            onExtractedChange={setHasCaptureExtraction}
+          />
+        ) : (
         <form ref={formRef} onSubmit={handleSubmit} noValidate className="space-y-3.5">
         {editing?.type === 'adjustment' ? (
           <div className="rounded-xl border border-white/10 bg-[#0b0d10] px-3 py-2 text-xs text-[#d3dae6]">
@@ -1237,6 +1446,7 @@ export function TransactionModal({
           </div>
         </div>
         </form>
+        )}
       </Modal>
 
       <ConfirmDialog
