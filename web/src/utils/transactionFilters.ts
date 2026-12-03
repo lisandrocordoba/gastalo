@@ -20,7 +20,9 @@ export interface TransactionFilterOptions {
 export function effectiveTransactionDate(
   tx: Pick<Transaction, 'occurred_at' | 'budget_month'>
 ): string {
-  return tx.budget_month && /^\d{4}-\d{2}$/.test(tx.budget_month)
+  return tx.budget_month &&
+    /^\d{4}-\d{2}$/.test(tx.budget_month) &&
+    tx.budget_month !== tx.occurred_at.slice(0, 7)
     ? `${tx.budget_month}-01`
     : tx.occurred_at;
 }

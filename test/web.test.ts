@@ -329,6 +329,10 @@ describe('transactionFilters — category "otros" and sorting', () => {
 
     expect(effectiveTransactionDate(salaryEarlyAssignedNextMonth)).toBe('2026-11-01');
     expect(effectiveTransactionDate(midNovExpense)).toBe('2026-11-15');
+    // Same-month budget_month must preserve occurred_at (regression: avoids burying 30/11 at 01/11)
+    expect(
+      effectiveTransactionDate({ occurred_at: '2026-11-30', budget_month: '2026-11' })
+    ).toBe('2026-11-30');
 
     const input = [salaryEarlyAssignedNextMonth, midNovExpense, octExpense];
     expect(sortTransactions(input, 'date_desc').map((t) => t.id)).toEqual([

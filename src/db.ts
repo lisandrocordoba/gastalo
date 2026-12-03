@@ -286,7 +286,11 @@ export function computeThirdPartyBalances(
 export function effectiveTransactionDate(
   tx: Pick<Transaction, 'occurred_at' | 'budget_month'>
 ): string {
-  if (tx.budget_month && isValidYearMonth(tx.budget_month)) {
+  if (
+    tx.budget_month &&
+    isValidYearMonth(tx.budget_month) &&
+    tx.budget_month !== tx.occurred_at.slice(0, 7)
+  ) {
     return `${tx.budget_month}-01`;
   }
   return tx.occurred_at;
@@ -2637,7 +2641,7 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
     if (!isValidYearMonth(trimmed)) {
       throw new ValidationError('Mes contable inválido (formato esperado YYYY-MM)');
     }
-    budgetMonth = trimmed;
+    budgetMonth = trimmed !== input.occurred_at.slice(0, 7) ? trimmed : null;
   }
 
   let statementMonth: string | null = null;
@@ -3093,6 +3097,9 @@ export async function updateTransaction(
       nextBudgetMonth = trimmed;
     }
   }
+  if (nextBudgetMonth && nextBudgetMonth === nextOccurredAt.slice(0, 7)) {
+    nextBudgetMonth = null;
+  }
 
   await db
     .prepare(
@@ -3153,7 +3160,7 @@ export async function listTransactions(
   const bindings: unknown[] = [];
 
   const effectiveDateExpr =
-    "CASE WHEN t.budget_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' THEN t.budget_month || '-01' ELSE t.occurred_at END";
+    "CASE WHEN t.budget_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' AND t.budget_month != substr(t.occurred_at, 1, 7) THEN t.budget_month || '-01' ELSE t.occurred_at END";
 
   if (filters.from && filters.to) {
     conditions.push(`${effectiveDateExpr} >= ? AND ${effectiveDateExpr} <= ?`);
