@@ -14,6 +14,8 @@ import {
   type MonthSummary,
   type ParsedIntent,
   type ParsedTransactionDraft,
+  type PlannedItem,
+  type PlannedLinkedTotals,
   type RecurringItem,
   type SupportedCurrency,
   type Tag,
@@ -93,6 +95,11 @@ const PARSE_SCHEMA = {
           },
           third_party_name: { type: ['string', 'null'] },
           shared_third_party_amount: { type: ['number', 'null'] },
+          planned_item_id: {
+            type: ['string', 'null'],
+            description:
+              'ID de un presupuesto o ingreso del plan activo SOLO si el usuario menciona explícitamente ese evento/presupuesto y coincide con type (expense o income); sino null',
+          },
         },
         required: ['type', 'amount', 'currency', 'account_id', 'description', 'occurred_at', 'tags'],
       },
@@ -188,6 +195,7 @@ interface RawParsedTransaction {
   budget_month?: unknown;
   third_party_name?: unknown;
   shared_third_party_amount?: unknown;
+  planned_item_id?: unknown;
 }
 
 interface RawManageOperation {
@@ -227,6 +235,7 @@ export function sanitizeParsedIntent(
       'id' | 'type' | 'currency' | 'is_default' | 'closing_day'
     >[];
     categories: (Pick<Category, 'id'> & { type?: CategoryType })[];
+    plannedItems?: Pick<PlannedItem, 'id' | 'type' | 'status'>[];
     today: string;
     defaultCurrency?: string;
   }
@@ -235,6 +244,11 @@ export function sanitizeParsedIntent(
     normalizeCurrency(params.defaultCurrency, 'ARS') ?? 'ARS';
   const accountMap = new Map(params.accounts.map((a) => [a.id, a]));
   const validCategoryIds = new Set(params.categories.map((c) => c.id));
+  const activePlannedMap = new Map(
+    (params.plannedItems ?? [])
+      .filter((p) => p.status === 'planned')
+      .map((p) => [p.id, p])
+  );
 
   const operations: ManageOperation[] = [];
   if (Array.isArray(parsed.operations)) {
@@ -538,6 +552,15 @@ export function sanitizeParsedIntent(
                 ? Math.round(rawShared * 100) / 100
                 : null;
 
+            const rawPlannedId =
+              typeof tx.planned_item_id === 'string' ? tx.planned_item_id.trim() : '';
+            const matchedPlanned =
+              rawPlannedId && (type === 'expense' || type === 'income')
+                ? activePlannedMap.get(rawPlannedId)
+                : undefined;
+            const planned_item_id =
+              matchedPlanned && matchedPlanned.type === type ? matchedPlanned.id : null;
+
             return [
               {
                 type,
@@ -559,6 +582,7 @@ export function sanitizeParsedIntent(
                 budget_month,
                 third_party_name,
                 shared_third_party_amount,
+                planned_item_id,
               },
             ];
           });
@@ -603,6 +627,7 @@ interface ParseInput {
   accounts: AccountWithBalance[];
   categories: Category[];
   tags: Tag[];
+  plannedItems?: PlannedItem[];
   today: string;
 }
 
@@ -633,6 +658,13 @@ export async function parseMessageWithGemini(env: Env, params: ParseInput): Prom
       : '(Sin categorías)';
 
   const tagList = params.tags.length > 0 ? params.tags.map((t) => `#${t.id}`).join(', ') : '(Sin etiquetas)';
+  const activePlanned = (params.plannedItems ?? []).filter((p) => p.status === 'planned');
+  const plannedSection =
+    activePlanned.length > 0
+      ? `\nPLANES / PRESUPUESTOS ACTIVOS (asigná planned_item_id SOLO si el usuario menciona explícitamente ese viaje/evento/ingreso y coincide el tipo expense/income; ante la duda dejá null. Cuando asignes planned_item_id, conservá la categoría específica interna del gasto —ej. "auto" para nafta, "salidas_social" para comidas, "compras" para compras, o "viajes" para alojamiento/pasajes/gasto general— porque en Análisis el plan ya los agrupa bajo su propia categoría, y NO agregues etiquetas redundantes como #vacaciones salvo que el usuario mencione explícitamente una etiqueta):\n${activePlanned
+          .map((p) => `- ${p.id}: ${p.name} (${p.type}, ${p.target_month})`)
+          .join('\n')}`
+      : '';
   const currentYm = params.today.slice(0, 7);
   const nextMonth = addMonths(currentYm, 1);
   const prevMonth = addMonths(currentYm, -1);
@@ -658,7 +690,7 @@ ${accountList}
 CATEGORÍAS DISPONIBLES (usar exactamente estos IDs solo para expense, income o create_recurring):
 ${categoryList}
 
-ETIQUETAS DISPONIBLES (devolver sin el #, ej. "hormiga"): ${tagList}
+ETIQUETAS DISPONIBLES (devolver sin el #, ej. "hormiga"): ${tagList}${plannedSection}
 ${emptyAccountsRule}
 
 REGLAS PARA MOVIMIENTOS (intent: "record"):
@@ -678,6 +710,7 @@ REGLAS PARA MOVIMIENTOS (intent: "record"):
    - Indumentaria y calzado -> "ropa"
    - Servicios fijos del hogar (luz, agua, gas, internet) -> "servicios"
    - Suscripciones y apps personales -> "suscripciones"
+   - Alojamiento, pasajes aéreos/micro, excursiones o gastos consolidados de viaje -> "viajes" (si existe)
 5. Mes contable (budget_month): si cobra un sueldo/ingreso a fin de mes para cubrir el mes siguiente (ej. "cobré el sueldo de diciembre" o "para el mes que viene"), poner budget_month = "${nextMonth}"; si no aclara otro mes, usar null.
 6. Etiquetas (tags): aplicá solo etiquetas existentes o nuevas en minúscula cuando el contexto del mensaje lo indique claramente (ej. "casa", "hormiga", "familia", "vacaciones", "emergencia").
 7. Inversiones (acciones, bonos, ETFs, criptomonedas, MEP): type: "investment", category_id: null.
@@ -767,6 +800,7 @@ REGLAS GENERALES:
   return sanitizeParsedIntent(parsed, {
     accounts: params.accounts,
     categories: params.categories,
+    plannedItems: params.plannedItems,
     today: params.today,
     defaultCurrency,
   });
@@ -783,12 +817,15 @@ export async function answerFinancialQuery(
     accounts: AccountWithBalance[];
     projection?: FutureProjection;
     recurringItems?: RecurringItem[];
+    plannedItems?: PlannedItem[];
+    plannedLinkedTotals?: Record<string, PlannedLinkedTotals>;
     defaultCurrency?: string;
   }
 ): Promise<string> {
   const ai = await createGenAIClient(env.GEMINI_API_KEY);
   const baseCurrency = normalizeCurrency(params.defaultCurrency, 'ARS') ?? 'ARS';
   const accountNameMap = new Map(params.accounts.map((a) => [a.id, a.name]));
+  const planNameMap = new Map((params.plannedItems ?? []).map((p) => [p.id, p.name]));
 
   const balancesStr =
     params.accounts.length > 0
@@ -811,6 +848,9 @@ export async function answerFinancialQuery(
       const accName = accountNameMap.get(t.account_id) ?? t.account_id;
       const details: string[] = [];
       if (t.category_id) details.push(`cat:${t.category_id}`);
+      if (t.planned_item_id) {
+        details.push(`plan:${planNameMap.get(t.planned_item_id) ?? t.planned_item_id}`);
+      }
       if (t.installments_total && t.installments_total > 1) {
         details.push(`${t.installments_total} cuotas`);
       }
@@ -887,6 +927,33 @@ ${projMonths
           .join('\n')}`
       : '';
 
+  const plannedList = (params.plannedItems ?? []).slice(0, 15);
+  const plansStr =
+    plannedList.length > 0
+      ? `\nPlanes y presupuestos:\n${plannedList
+          .map((p) => {
+            const kind = p.type === 'income' ? 'ingreso planeado' : 'presupuesto';
+            const statusPart =
+              p.status === 'completed'
+                ? 'completado'
+                : p.enabled === 0
+                  ? 'activo, pausado en simulador'
+                  : 'activo';
+            const linked = params.plannedLinkedTotals?.[p.id];
+            let linkedPart = '';
+            if (linked && linked.count > 0) {
+              const amounts: string[] = [];
+              if (linked.ars > 0) amounts.push(formatCurrency(linked.ars, 'ARS'));
+              if (linked.usd > 0) amounts.push(formatCurrency(linked.usd, 'USD'));
+              if (linked.brl > 0) amounts.push(formatCurrency(linked.brl, 'BRL'));
+              const verb = p.type === 'income' ? 'cobrado' : 'gastado';
+              linkedPart = ` · ${verb} real: ${amounts.join(' + ')} (${linked.count} movs)`;
+            }
+            return `- ${p.name} (${kind}, ${statusPart}, ${p.target_month}): estimado ${formatCurrency(p.amount, p.currency)}${linkedPart}`;
+          })
+          .join('\n')}`
+      : '';
+
   const prompt = `<pregunta_usuario>
 ${params.question}
 </pregunta_usuario>
@@ -921,6 +988,7 @@ ${statementsStr}
 Resúmenes vencidos sin pagar:
 ${overdueStr}
 ${recurringStr}
+${plansStr}
 ${projStr}
 
 Últimos movimientos del mes:

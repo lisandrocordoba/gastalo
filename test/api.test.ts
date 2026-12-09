@@ -20,6 +20,9 @@ import type {
   MonthSummary,
   MonthlyHistoryPoint,
   OverdueCardAlert,
+  PlannedItem,
+  PlannerContext,
+  RecurringItem,
   Transaction,
 } from '../src/types';
 import { addMonths } from '../src/utils';
@@ -1552,6 +1555,558 @@ describe('Backend HTTP/D1 API integration', () => {
         }),
       });
       expect(noKeyRes.status).toBe(503);
+    });
+
+    it('supports full /api/planned CRUD, direct planned_item_id linkage across months, shared purchase own-only linkage, realize close_plan, and viajeros category seed', async () => {
+      // Seeded base category "viajes" from migration 0005_liquidity_planner.sql
+      const catsRes = await apiJson<{ categories: Array<{ id: string; name: string }> }>(
+        env,
+        '/api/categories'
+      );
+      expect(catsRes.status).toBe(200);
+      expect(catsRes.data.categories.some((c) => c.id === 'viajes')).toBe(true);
+
+      // Setup accounts
+      const walletRes = await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Cuenta Principal',
+          type: 'wallet',
+          currency: 'ARS',
+          initial_balance: 500000,
+          is_default: 1,
+        }),
+      });
+      expect(walletRes.status).toBe(201);
+      const walletId = walletRes.data.account.id;
+
+      const cardRes = await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Tarjeta Principal',
+          type: 'credit_card',
+          currency: 'ARS',
+          closing_day: 25,
+          due_day: 10,
+        }),
+      });
+      expect(cardRes.status).toBe(201);
+      const cardId = cardRes.data.account.id;
+
+      // Income recurring succeeds on wallet, rejected on credit_card
+      const badRecIncome = await apiJson(env, '/api/recurring', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Sueldo',
+          type: 'income',
+          amount: 1000000,
+          account_id: cardId,
+        }),
+      });
+      expect(badRecIncome.status).toBe(400);
+
+      const okRecIncome = await apiJson<{ recurringItem: RecurringItem }>(env, '/api/recurring', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Sueldo',
+          type: 'income',
+          amount: 1000000,
+          account_id: walletId,
+          day_of_month: 5,
+          start_month: '2026-12',
+        }),
+      });
+      expect(okRecIncome.status).toBe(201);
+      expect(okRecIncome.data.recurringItem.type).toBe('income');
+
+      // Validation errors on /api/planned
+      const badCur = await apiJson(env, '/api/planned', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Viaje EUR',
+          type: 'expense',
+          amount: 500,
+          currency: 'EUR',
+          target_month: '2027-01',
+        }),
+      });
+      expect(badCur.status).toBe(400);
+
+      const badDateMonth = await apiJson(env, '/api/planned', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Mismatched',
+          type: 'expense',
+          amount: 10000,
+          target_month: '2027-01',
+          target_date: '2026-12-20',
+        }),
+      });
+      expect(badDateMonth.status).toBe(400);
+
+      const badIncomeCard = await apiJson(env, '/api/planned', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Aguinaldo',
+          type: 'income',
+          amount: 400000,
+          target_month: '2026-12',
+          account_id: cardId,
+        }),
+      });
+      expect(badIncomeCard.status).toBe(400);
+
+      // Create planned expense & planned income
+      const vacPlanRes = await apiJson<{ plannedItem: PlannedItem }>(env, '/api/planned', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Presupuesto Vacaciones',
+          type: 'expense',
+          amount: 800000,
+          currency: 'ARS',
+          target_month: '2027-01',
+          target_date: '2027-01-15',
+          category_id: 'viajes',
+        }),
+      });
+      expect(vacPlanRes.status).toBe(201);
+      const vacPlanId = vacPlanRes.data.plannedItem.id;
+
+      const bonusPlanRes = await apiJson<{ plannedItem: PlannedItem }>(env, '/api/planned', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Aguinaldo',
+          type: 'income',
+          amount: 450000,
+          currency: 'ARS',
+          target_month: '2026-12',
+          target_date: '2026-12-18',
+          account_id: walletId,
+        }),
+      });
+      expect(bonusPlanRes.status).toBe(201);
+      const bonusPlanId = bonusPlanRes.data.plannedItem.id;
+
+      // Reject linking transaction with mismatched type (income tx -> expense plan)
+      const mismatchTx = await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'income',
+          amount: 10000,
+          account_id: walletId,
+          description: 'Tipo cruzado',
+          occurred_at: '2026-10-12',
+          planned_item_id: vacPlanId,
+        }),
+      });
+      expect(mismatchTx.status).toBe(400);
+
+      // Record an expense in OCTOBER with internal category 'auto' linked to vacPlanId (category 'viajes')
+      const octExpense = await apiJson<{ transaction: Transaction }>(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 220000,
+          account_id: walletId,
+          category_id: 'auto',
+          description: 'Nafta ruta',
+          occurred_at: '2026-10-12',
+          planned_item_id: vacPlanId,
+        }),
+      });
+      expect(octExpense.status).toBe(201);
+      expect(octExpense.data.transaction.planned_item_id).toBe(vacPlanId);
+
+      // Verify October bootstrap rolls 'auto' trip fuel into plan category 'viajes' while preserving raw breakdown
+      const octBoot = await apiJson<{ summary: MonthSummary }>(
+        env,
+        '/api/bootstrap?from=2026-10-01&to=2026-10-31&basis=cash&statementMonth=2026-10'
+      );
+      expect(octBoot.status).toBe(200);
+      expect(octBoot.data.summary.by_category.map((c) => [c.category_id, c.total])).toEqual([
+        ['viajes', 220000],
+      ]);
+      expect(octBoot.data.summary.by_category_raw?.map((c) => [c.category_id, c.total])).toEqual([
+        ['auto', 220000],
+      ]);
+
+      // Shared purchase linked to vacPlanId links ONLY the own expense (80k), NOT third_party (70k)
+      const sharedVac = await apiJson<{ transactions: Transaction[] }>(
+        env,
+        '/api/transactions/shared',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            account_id: cardId,
+            currency: 'ARS',
+            category_id: 'viajes',
+            description: 'Cena viaje',
+            occurred_at: '2026-12-05',
+            own_amount: 80000,
+            third_party_amount: 70000,
+            third_party_name: 'Acompañante',
+            planned_item_id: vacPlanId,
+          }),
+        }
+      );
+      expect(sharedVac.status).toBe(201);
+      const ownShared = sharedVac.data.transactions.find((t) => t.type === 'expense')!;
+      const tpShared = sharedVac.data.transactions.find((t) => t.type === 'third_party')!;
+      expect(ownShared.planned_item_id).toBe(vacPlanId);
+      expect(tpShared.planned_item_id).toBeNull();
+
+      // Changing plan type when linked transactions exist must fail with 409 Conflict
+      const badTypeFlip = await apiJson(env, `/api/planned/${vacPlanId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ type: 'income' }),
+      });
+      expect(badTypeFlip.status).toBe(409);
+
+      // Bootstrap queried for NOVEMBER still receives exact linked totals (220k + 80k = 300k, count = 2)
+      const bootRes = await apiJson<{
+        plannedItems: PlannedItem[];
+        plannerContext: PlannerContext;
+      }>(env, '/api/bootstrap?from=2026-11-01&to=2026-11-30&basis=cash&statementMonth=2026-11');
+      expect(bootRes.status).toBe(200);
+      expect(bootRes.data.plannedItems).toHaveLength(2);
+      expect(bootRes.data.plannerContext.planned_linked_totals[vacPlanId]).toEqual({
+        ars: 300000,
+        usd: 0,
+        brl: 0,
+        count: 2,
+      });
+
+      // GET /api/planned/:id/transactions returns the 2 linked txs
+      const linkedList = await apiJson<{ transactions: Transaction[] }>(
+        env,
+        `/api/planned/${vacPlanId}/transactions`
+      );
+      expect(linkedList.status).toBe(200);
+      expect(linkedList.data.transactions).toHaveLength(2);
+
+      // Realize expense with close_plan: false keeps plan open & links tx
+      const partialRealize = await apiJson<{ transaction: Transaction; plannedItem: PlannedItem }>(
+        env,
+        `/api/planned/${vacPlanId}/realize`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            account_id: walletId,
+            amount: 50000,
+            description: 'Nafta ruta',
+            occurred_at: '2026-12-06',
+            close_plan: false,
+          }),
+        }
+      );
+      expect(partialRealize.status).toBe(201);
+      expect(partialRealize.data.transaction.planned_item_id).toBe(vacPlanId);
+      expect(partialRealize.data.plannedItem.status).toBe('planned');
+
+      // Toggle enabled OFF via PATCH
+      const patchRes = await apiJson<{ plannedItem: PlannedItem }>(
+        env,
+        `/api/planned/${vacPlanId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: 0, amount: 900000 }),
+        }
+      );
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.data.plannedItem.enabled).toBe(0);
+      expect(patchRes.data.plannedItem.amount).toBe(900000);
+
+      // Realize Aguinaldo with default close_plan (true) -> creates linked tx & marks completed
+      const realizeRes = await apiJson<{ transaction: Transaction; plannedItem: PlannedItem }>(
+        env,
+        `/api/planned/${bonusPlanId}/realize`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: 465000,
+            occurred_at: '2026-12-18',
+          }),
+        }
+      );
+      expect(realizeRes.status).toBe(201);
+      expect(realizeRes.data.transaction.type).toBe('income');
+      expect(realizeRes.data.transaction.amount).toBe(465000);
+      expect(realizeRes.data.transaction.planned_item_id).toBe(bonusPlanId);
+      expect(realizeRes.data.plannedItem.status).toBe('completed');
+
+      // Double-realize must return 409 Conflict
+      const secondRealize = await apiJson(env, `/api/planned/${bonusPlanId}/realize`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      expect(secondRealize.status).toBe(409);
+
+      // Deleting planned item preserves linked transactions with planned_item_id = NULL (ON DELETE SET NULL)
+      const delRes = await apiJson<{ ok: boolean }>(env, `/api/planned/${vacPlanId}`, {
+        method: 'DELETE',
+      });
+      expect(delRes.status).toBe(200);
+      expect(delRes.data.ok).toBe(true);
+
+      const listRes = await apiJson<{ plannedItems: PlannedItem[] }>(env, '/api/planned');
+      expect(listRes.status).toBe(200);
+      expect(listRes.data.plannedItems.map((i) => i.id)).toEqual([bonusPlanId]);
+    });
+
+    it('enforces domain integrity across accounts, categories, transactions, recurring items, planned items, and CSV export', async () => {
+      const wallet = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Billetera ARS',
+            type: 'wallet',
+            currency: 'ARS',
+            initial_balance: 500000,
+            is_default: 1,
+          }),
+        })
+      ).data.account;
+      const usdWallet = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Ahorro USD',
+            type: 'savings',
+            currency: 'USD',
+            initial_balance: 100,
+          }),
+        })
+      ).data.account;
+      const card = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'TC Visa',
+            type: 'credit_card',
+            currency: 'ARS',
+            closing_day: 25,
+            due_day: 10,
+          }),
+        })
+      ).data.account;
+
+      // 1. Reject income / transfer / investment on credit_card
+      for (const badPayload of [
+        { type: 'income', amount: 1000, account_id: card.id, description: 'Bad inc', occurred_at: '2026-12-05' },
+        {
+          type: 'transfer',
+          amount: 1000,
+          account_id: card.id,
+          to_account_id: wallet.id,
+          description: 'Bad trf',
+          occurred_at: '2026-12-05',
+        },
+        { type: 'investment', amount: 1000, account_id: card.id, description: 'Bad inv', occurred_at: '2026-12-05' },
+      ]) {
+        const res = await apiJson(env, '/api/transactions', {
+          method: 'POST',
+          body: JSON.stringify(badPayload),
+        });
+        expect(res.status).toBe(400);
+      }
+
+      // 2. Reject installments on non-card account
+      const badInst = await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 30000,
+          account_id: wallet.id,
+          category_id: 'compras',
+          description: 'Cuotas en débito',
+          occurred_at: '2026-12-05',
+          installments_total: 3,
+        }),
+      });
+      expect(badInst.status).toBe(400);
+
+      // 3. Moving an existing card installment tx to a liquid wallet strips card-only fields cleanly
+      const cardInstTx = (
+        await apiJson<{ transaction: Transaction }>(env, '/api/transactions', {
+          method: 'POST',
+          body: JSON.stringify({
+            type: 'expense',
+            amount: 60000,
+            account_id: card.id,
+            category_id: 'compras',
+            description: 'Auriculares',
+            occurred_at: '2026-12-05',
+            installments_total: 6,
+            statement_month: '2027-01',
+          }),
+        })
+      ).data.transaction;
+      expect(cardInstTx.installments_total).toBe(6);
+      expect(cardInstTx.statement_month).toBe('2027-01');
+
+      const movedToWallet = await apiJson<{ transaction: Transaction }>(
+        env,
+        `/api/transactions/${cardInstTx.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ account_id: wallet.id }),
+        }
+      );
+      expect(movedToWallet.status).toBe(200);
+      expect(movedToWallet.data.transaction.installments_total).toBeNull();
+      expect(movedToWallet.data.transaction.first_installment_month).toBeNull();
+      expect(movedToWallet.data.transaction.statement_month).toBeNull();
+
+      // 4. Reject nonexistent or type-mismatched category on tx, recurring, planned, shared
+      const badCatTx = await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 5000,
+          account_id: wallet.id,
+          category_id: 'sueldo',
+          description: 'Wrong cat type',
+          occurred_at: '2026-12-05',
+        }),
+      });
+      expect(badCatTx.status).toBe(400);
+
+      const missingCatTx = await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 5000,
+          account_id: wallet.id,
+          category_id: 'no_existe',
+          description: 'Missing cat',
+          occurred_at: '2026-12-05',
+        }),
+      });
+      expect(missingCatTx.status).toBe(400);
+
+      const badCatRec = await apiJson(env, '/api/recurring', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Sueldo mal categorizado',
+          type: 'income',
+          amount: 100000,
+          account_id: wallet.id,
+          category_id: 'supermercado',
+        }),
+      });
+      expect(badCatRec.status).toBe(400);
+
+      const badCatPlan = await apiJson(env, '/api/planned', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Aguinaldo mal categorizado',
+          type: 'income',
+          amount: 200000,
+          target_month: '2026-12',
+          category_id: 'viajes',
+        }),
+      });
+      expect(badCatPlan.status).toBe(400);
+
+      // 5. Account currency change blocked by recurring_items (even with 0 txs) & type->credit_card blocked by income recurring
+      const recOnlyAcc = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Solo Fijos', type: 'wallet', currency: 'ARS' }),
+        })
+      ).data.account;
+      const recIncome = await apiJson(env, '/api/recurring', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Ingreso fijo',
+          type: 'income',
+          amount: 100000,
+          account_id: recOnlyAcc.id,
+          category_id: 'sueldo',
+        }),
+      });
+      expect(recIncome.status).toBe(201);
+
+      const badAccCcy = await apiJson(env, `/api/accounts/${recOnlyAcc.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ currency: 'USD' }),
+      });
+      expect(badAccCcy.status).toBe(409);
+
+      const badAccToCard = await apiJson(env, `/api/accounts/${recOnlyAcc.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ type: 'credit_card' }),
+      });
+      expect(badAccToCard.status).toBe(409);
+
+      // 6. deleteCategory blocked when referenced by planned_items, and GET /api/planned/:id/transactions returns 404 on unknown id
+      const customCat = (
+        await apiJson<{ category: { id: string } }>(env, '/api/categories', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Escapadas', icon: '🏕️', type: 'expense', color: '#22c55e' }),
+        })
+      ).data.category;
+      const plan = (
+        await apiJson<{ plannedItem: PlannedItem }>(env, '/api/planned', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: '=Escapada Sierra',
+            type: 'expense',
+            amount: 150000,
+            target_month: '2026-12',
+            category_id: customCat.id,
+          }),
+        })
+      ).data.plannedItem;
+
+      const blockedCatDel = await apiJson(env, `/api/categories/${customCat.id}`, {
+        method: 'DELETE',
+      });
+      expect(blockedCatDel.status).toBe(409);
+
+      const missingPlanTxs = await apiJson(env, '/api/planned/nonexistent_plan/transactions');
+      expect(missingPlanTxs.status).toBe(404);
+
+      // 7. CSV export includes Monto Recibido (to_amount) and Plan (with formula neutralization)
+      const linkedTx = await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 40000,
+          account_id: wallet.id,
+          category_id: 'auto',
+          description: 'Peajes',
+          occurred_at: '2026-12-08',
+          planned_item_id: plan.id,
+        }),
+      });
+      expect(linkedTx.status).toBe(201);
+
+      const fxTrf = await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'transfer',
+          amount: 150000,
+          account_id: wallet.id,
+          to_account_id: usdWallet.id,
+          to_amount: 100,
+          description: 'Compra USD',
+          occurred_at: '2026-12-08',
+        }),
+      });
+      expect(fxTrf.status).toBe(201);
+
+      const csvRes = await app.request(
+        '/api/export.csv?from=2026-12-01&to=2026-12-31',
+        { headers: authHeaders() },
+        env
+      );
+      expect(csvRes.status).toBe(200);
+      const csvText = await csvRes.text();
+      expect(csvText).toContain('Monto Recibido');
+      expect(csvText).toContain('Plan');
+      expect(csvText).toContain("'=Escapada Sierra");
+      expect(csvText).toContain(',100,');
     });
   });
 });

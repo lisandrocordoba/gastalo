@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { computeLiquidityPlan as computeBackendLiquidityPlan } from '../src/planner';
 import type {
   AccountWithBalance,
   MonthProjection,
   MonthSummary,
   PaidStatementItem,
+  PlannedItem,
+  PlannerContext,
+  RecurringItem,
   Transaction,
 } from '../web/src/types';
+import { computeLiquidityPlan as computeWebLiquidityPlan } from '../web/src/utils/liquidityPlanner';
 import {
   buildCurrentStatusMetrics,
   buildHeadlineStatusView,
@@ -790,5 +795,238 @@ describe('batchCapture frontend helpers', () => {
     expect(
       resolveBatchLastDayOfMonth([{ date: '2026-10-08', included: true }], '2026-11-01')
     ).toBe('2026-10-31');
+  });
+});
+
+describe('web/backend liquidityPlanner parity', () => {
+  it('produces identical KPIs, evaluations, and timeline between web and backend engines', () => {
+    const accounts: AccountWithBalance[] = [
+      {
+        id: 'w_ars',
+        name: 'Billetera',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 0,
+        color: '#009EE3',
+        is_default: 1,
+        balance: 500000,
+      },
+      {
+        id: 's_usd',
+        name: 'Ahorro USD',
+        type: 'savings',
+        currency: 'USD',
+        initial_balance: 0,
+        color: '#22C55E',
+        is_default: 0,
+        balance: 300,
+      },
+      {
+        id: 'tc_ars',
+        name: 'Tarjeta ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        color: '#18181B',
+        is_default: 0,
+        due_day: 10,
+        closing_day: 25,
+        balance: -400000,
+      },
+    ];
+
+    const recurring: RecurringItem[] = [
+      {
+        id: 'r_sueldo',
+        name: 'Sueldo',
+        type: 'income',
+        amount: 800000,
+        currency: 'ARS',
+        account_id: 'w_ars',
+        category_id: 'sueldo',
+        day_of_month: 2,
+        start_month: '2026-01',
+        active: 1,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'r_net',
+        name: 'Internet',
+        type: 'expense',
+        amount: 35000,
+        currency: 'ARS',
+        account_id: 'w_ars',
+        category_id: 'servicios',
+        day_of_month: 18,
+        start_month: '2026-01',
+        active: 1,
+        created_at: '2026-01-01',
+      },
+    ];
+
+    const planned: PlannedItem[] = [
+      {
+        id: 'p_1',
+        name: 'Aguinaldo',
+        type: 'income',
+        amount: 400000,
+        currency: 'ARS',
+        target_month: '2026-12',
+        target_date: '2026-12-18',
+        account_id: 'w_ars',
+        category_id: null,
+        enabled: 1,
+        status: 'planned',
+        notes: null,
+        created_at: '2026-12-01',
+      },
+      {
+        id: 'p_2',
+        name: 'Viaje',
+        type: 'expense',
+        amount: 500,
+        currency: 'USD',
+        target_month: '2027-01',
+        target_date: '2027-01-12',
+        account_id: null,
+        category_id: null,
+        enabled: 1,
+        status: 'planned',
+        notes: null,
+        created_at: '2026-12-01',
+      },
+    ];
+
+    const ctx: PlannerContext = {
+      upcoming_card_statements: [
+        {
+          account_id: 'tc_ars',
+          account_name: 'Tarjeta ARS',
+          currency: 'ARS',
+          statement_month: '2026-12',
+          due_date: '2026-12-10',
+          is_overdue: false,
+          total_due: 400000,
+          own_total: 400000,
+          third_party_total: 0,
+          remaining_due: 400000,
+          unposted_recurring_total: 0,
+          status: 'pending',
+          one_pay_count: 2,
+          installment_count: 1,
+          unposted_recurring_count: 0,
+          items_preview: ['Compra A', 'Compra B'],
+        },
+      ],
+      posted_current_month_recurring_ids: [],
+      planned_linked_totals: {
+        p_2: { ars: 120000, usd: 100, brl: 0, count: 2 },
+      },
+    };
+
+    const webRes = computeWebLiquidityPlan(accounts, recurring, planned, ctx, {
+      today: '2026-12-04',
+      horizonMonths: 3,
+      selectedAccountIds: ['w_ars', 's_usd'],
+      includeRecurringIncomes: true,
+      fx: { usd_to_ars: 1200, brl_to_ars: 200 },
+    });
+
+    const backendRes = computeBackendLiquidityPlan(
+      accounts.map((a) => ({ ...a, created_at: '2026-01-01' })),
+      recurring,
+      planned,
+      ctx,
+      {
+        today: '2026-12-04',
+        horizonMonths: 3,
+        selectedAccountIds: ['w_ars', 's_usd'],
+        includeRecurringIncomes: true,
+        fxRates: { usd_to_ars: 1200, brl_to_ars: 200 },
+      }
+    );
+
+    expect(webRes).toEqual(backendRes);
+    // Verify USD Viaje = 500 * 1200 = 600k; linked = 120k + 100*1200 = 240k (2 txs); remaining = 360k!
+    const viajeEval = webRes.planned_evaluations.find((e) => e.item.id === 'p_2')!;
+    expect(viajeEval.amount_ars).toBe(600000);
+    expect(viajeEval.linked_count).toBe(2);
+    expect(viajeEval.linked_ars).toBe(240000);
+    expect(viajeEval.remaining_ars).toBe(360000);
+  });
+
+  it('cross-filters transactions and paid_statement_items by Plan category when groupByPlanCategory is enabled', () => {
+    const planCategoryMap = new Map<string, string>([['p_trip', 'viajes']]);
+    const txs: Transaction[] = [
+      makeTransaction({
+        id: 'reg_auto',
+        type: 'expense',
+        amount: 20000,
+        category_id: 'auto',
+      }),
+      makeTransaction({
+        id: 'trip_nafta',
+        type: 'expense',
+        amount: 171000,
+        category_id: 'auto',
+        planned_item_id: 'p_trip',
+      }),
+    ];
+    const paidItems = [
+      {
+        transaction_id: 'trip_cena_tc',
+        payment_transaction_id: 'pay_1',
+        card_account_id: 'tc_ars',
+        card_account_name: 'TC',
+        statement_month: '2026-12',
+        paid_at: '2026-12-09',
+        occurred_at: '2026-11-20',
+        description: 'Cena viaje',
+        category_id: 'salidas_social',
+        planned_item_id: 'p_trip',
+        tags: [],
+        installment_number: 1,
+        installments_total: 1,
+        installment_amount: 142000,
+        prorated_amount: 142000,
+        currency: 'ARS',
+      },
+    ];
+
+    // Grouped by plan (default): filtering 'viajes' finds trip_nafta + paid trip_cena_tc; filtering 'auto' finds only reg_auto!
+    expect(
+      filterTransactions(txs, {
+        ...makeFilterOptions(),
+        planCategoryMap,
+        groupByPlanCategory: true,
+        selectedCategory: 'viajes',
+      }).map((t) => t.id)
+    ).toEqual(['trip_nafta']);
+    expect(
+      filterTransactions(txs, {
+        ...makeFilterOptions(),
+        planCategoryMap,
+        groupByPlanCategory: true,
+        selectedCategory: 'auto',
+      }).map((t) => t.id)
+    ).toEqual(['reg_auto']);
+    expect(
+      filterPaidStatementItems(paidItems, {
+        ...makeFilterOptions(),
+        planCategoryMap,
+        groupByPlanCategory: true,
+        selectedCategory: 'viajes',
+      }).map((i) => i.transaction_id)
+    ).toEqual(['trip_cena_tc']);
+
+    // Raw mode (groupByPlanCategory: false): filtering 'auto' includes both regular + trip fuel!
+    expect(
+      filterTransactions(txs, {
+        ...makeFilterOptions(),
+        planCategoryMap,
+        groupByPlanCategory: false,
+        selectedCategory: 'auto',
+      }).map((t) => t.id)
+    ).toEqual(['reg_auto', 'trip_nafta']);
   });
 });

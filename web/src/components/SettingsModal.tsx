@@ -799,7 +799,7 @@ export function SettingsModal({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-[#a1a9b8]">
-                  Suscripciones y gastos fijos mensuales en cuentas líquidas o tarjetas.
+                  Suscripciones, gastos fijos e ingresos mensuales en cuentas líquidas o tarjetas.
                 </p>
                 <button
                   type="button"
@@ -808,18 +808,19 @@ export function SettingsModal({
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[var(--action-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  Nuevo gasto fijo
+                  Nuevo fijo
                 </button>
               </div>
 
               {recurringItems.length === 0 ? (
                 <p className="rounded-xl border border-dashed border-white/15 p-6 text-center text-xs text-[#a1a9b8]">
-                  No tenés gastos fijos ni suscripciones cargadas todavía.
+                  No tenés movimientos fijos ni suscripciones cargadas todavía.
                 </p>
               ) : (
                 <div className="max-h-80 divide-y divide-white/8 overflow-y-auto rounded-xl border border-white/10 bg-[#0b0d10]">
                   {recurringItems.map((item) => {
                     const acc = accounts.find((a) => a.id === item.account_id);
+                    const isRecIncome = item.type === 'income';
                     return (
                       <div
                         key={item.id}
@@ -830,7 +831,14 @@ export function SettingsModal({
                             item.active === 1 ? 'text-[#f3f5f8]' : 'text-[#8b95a7] line-through'
                           }`}
                         >
-                          <p className="truncate font-semibold">{item.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="truncate font-semibold">{item.name}</p>
+                            {isRecIncome && (
+                              <span className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-1.5 py-0.2 text-[11px] font-medium text-[#34d399]">
+                                Ingreso fijo
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-[#8b95a7]">
                             {acc?.name ?? item.account_id}
                             {item.start_month ? ` · desde ${formatMonthEs(item.start_month)}` : ''}
@@ -838,7 +846,12 @@ export function SettingsModal({
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
-                          <span className="mr-1 font-semibold text-[#f3f5f8] tabular-nums">
+                          <span
+                            className={`mr-1 font-semibold tabular-nums ${
+                              isRecIncome ? 'text-[#34d399]' : 'text-[#f3f5f8]'
+                            }`}
+                          >
+                            {isRecIncome ? '+' : ''}
                             {formatMoney(item.amount, item.currency)}
                           </span>
                           <button

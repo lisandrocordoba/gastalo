@@ -146,6 +146,7 @@ export interface Transaction {
   budget_month: string | null;
   third_party_name: string | null;
   linked_group_id: string | null;
+  planned_item_id?: string | null;
   tags: string[];
   created_at: string;
 }
@@ -170,6 +171,7 @@ export interface TransactionInput {
   budget_month?: string | null;
   third_party_name?: string | null;
   linked_group_id?: string | null;
+  planned_item_id?: string | null;
   tags?: string[];
 }
 
@@ -185,6 +187,7 @@ export interface SharedPurchaseInput {
   installments_total?: number | null;
   first_installment_month?: string | null;
   statement_month?: string | null;
+  planned_item_id?: string | null;
   tags?: string[];
   source: string;
   raw_input?: string | null;
@@ -208,6 +211,7 @@ export interface ParsedTransactionDraft {
   budget_month: string | null;
   third_party_name: string | null;
   shared_third_party_amount: number | null;
+  planned_item_id?: string | null;
 }
 
 export type ManageOperation =
@@ -281,6 +285,7 @@ export interface CardStatementItem {
   description: string;
   type: 'expense' | 'third_party';
   category_id: string | null;
+  planned_item_id?: string | null;
   tags: string[];
   installment_number: number;
   installments_total: number;
@@ -354,6 +359,7 @@ export interface PaidStatementItem {
   occurred_at: string;
   description: string;
   category_id: string | null;
+  planned_item_id?: string | null;
   tags: string[];
   installment_number: number;
   installments_total: number;
@@ -386,6 +392,7 @@ export interface MonthSummary {
   usd_expense: number;
   brl_expense: number;
   by_category: CategoryBreakdown[];
+  by_category_raw?: CategoryBreakdown[];
   by_tag: TagBreakdown[];
   third_party_pending: number;
   third_party_by_person: ThirdPartyBalance[];
@@ -501,4 +508,156 @@ export interface BatchExtractionResult {
   duplicate_count: number;
   total_amount: number;
   warnings: string[];
+}
+
+export type PlannedItemType = 'income' | 'expense';
+export type PlannedItemStatus = 'planned' | 'completed';
+
+export interface PlannedItem {
+  id: string;
+  name: string;
+  type: PlannedItemType;
+  amount: number;
+  currency: SupportedCurrency;
+  target_month: string;
+  target_date: string | null;
+  account_id: string | null;
+  category_id: string | null;
+  enabled: number;
+  status: PlannedItemStatus;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface PlannedItemInput {
+  name: string;
+  type: PlannedItemType;
+  amount: number;
+  currency?: string;
+  target_month: string;
+  target_date?: string | null;
+  account_id?: string | null;
+  category_id?: string | null;
+  enabled?: number;
+  status?: PlannedItemStatus;
+  notes?: string | null;
+}
+
+export type PlannedItemPatch = Partial<PlannedItemInput>;
+
+export interface RealizePlannedItemInput {
+  account_id?: string;
+  amount?: number;
+  currency?: string;
+  category_id?: string | null;
+  description?: string;
+  occurred_at?: string;
+  budget_month?: string | null;
+  statement_month?: string | null;
+  installments_total?: number | null;
+  first_installment_month?: string | null;
+  tags?: string[];
+  close_plan?: boolean;
+}
+
+export interface PlannedLinkedTotals {
+  ars: number;
+  usd: number;
+  brl: number;
+  count: number;
+}
+
+export interface PlannerCardStatementEntry {
+  account_id: string;
+  account_name: string;
+  currency: string;
+  statement_month: string;
+  due_date: string;
+  is_overdue: boolean;
+  total_due: number;
+  own_total: number;
+  third_party_total: number;
+  remaining_due: number;
+  unposted_recurring_total: number;
+  status: 'pending' | 'partial';
+  one_pay_count: number;
+  installment_count: number;
+  unposted_recurring_count: number;
+  items_preview: string[];
+}
+
+export interface PlannerContext {
+  upcoming_card_statements: PlannerCardStatementEntry[];
+  posted_current_month_recurring_ids: string[];
+  planned_linked_totals: Record<string, PlannedLinkedTotals>;
+}
+
+export type LiquidityTimelineEventKind =
+  | 'card_statement'
+  | 'recurring_expense'
+  | 'recurring_income'
+  | 'planned_expense'
+  | 'planned_income';
+
+export interface LiquidityTimelineEvent {
+  id: string;
+  date: string;
+  month: string;
+  kind: LiquidityTimelineEventKind;
+  label: string;
+  subtitle: string;
+  amount_original: number;
+  currency: string;
+  amount_ars: number;
+  running_balance_ars: number;
+  is_overdue: boolean;
+  is_undated: boolean;
+  source_id?: string;
+}
+
+export interface PlannedItemEvaluation {
+  item: PlannedItem;
+  amount_ars: number;
+  linked_count: number;
+  linked_ars: number;
+  remaining_ars: number;
+  progress_pct: number | null;
+  is_over_budget: boolean;
+  over_budget_ars: number;
+  in_horizon: boolean;
+  missing_fx: boolean;
+}
+
+export interface LiquidityPlanOptions {
+  today: string;
+  horizonMonths?: 1 | 3 | 6;
+  selectedAccountIds?: string[];
+  includeRecurringIncomes?: boolean;
+  fxRates?: FxRatesInput | null;
+}
+
+export interface LiquidityPlanResult {
+  today: string;
+  current_month: string;
+  horizon_months: 1 | 3 | 6;
+  horizon_end_month: string;
+  base_liquidity_ars: number;
+  selected_account_ids: string[];
+  card_statements_total_ars: number;
+  recurring_expenses_total_ars: number;
+  recurring_incomes_total_ars: number;
+  planned_expenses_remaining_ars: number;
+  planned_incomes_total_ars: number;
+  free_today_conservative_ars: number;
+  projected_with_plan_ars: number;
+  min_balance_ars: number;
+  min_balance_date: string;
+  min_balance_event_label: string;
+  has_cash_dip: boolean;
+  beyond_horizon_card_ars: number;
+  beyond_horizon_card_count: number;
+  beyond_horizon_planned_count: number;
+  missing_fx_currencies: SupportedCurrency[];
+  planned_evaluations: PlannedItemEvaluation[];
+  timeline: LiquidityTimelineEvent[];
 }

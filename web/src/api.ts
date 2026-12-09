@@ -8,6 +8,10 @@ import type {
   Category,
   FxSettingsPatch,
   FxSnapshot,
+  PlannedItem,
+  PlannedItemInput,
+  PlannedItemPatch,
+  RealizePlannedItemPayload,
   RecurringItem,
   Tag,
   Transaction,
@@ -31,14 +35,22 @@ declare global {
 const TOKEN_STORAGE_KEY = 'gasti_dashboard_token';
 
 export function getStoredToken(): string {
-  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
 }
 
 export function setStoredToken(token: string): void {
-  if (token) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access restrictions
   }
 }
 
@@ -123,6 +135,7 @@ export interface CreateTransactionPayload {
   statement_month?: string | null;
   budget_month?: string | null;
   third_party_name?: string | null;
+  planned_item_id?: string | null;
 }
 
 export function createTransaction(input: CreateTransactionPayload): Promise<{ transaction: Transaction }> {
@@ -144,6 +157,7 @@ export interface CreateSharedPurchasePayload {
   installments_total?: number | null;
   first_installment_month?: string | null;
   tags?: string[];
+  planned_item_id?: string | null;
 }
 
 export function createSharedPurchase(
@@ -332,6 +346,7 @@ export function updateRecurringItem(
   id: string,
   patch: Partial<{
     name: string;
+    type: 'expense' | 'income';
     amount: number;
     currency: string;
     account_id: string;
@@ -351,6 +366,45 @@ export function deleteRecurringItem(id: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/recurring/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
+}
+
+export function createPlannedItem(input: PlannedItemInput): Promise<{ plannedItem: PlannedItem }> {
+  return apiFetch('/api/planned', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updatePlannedItem(
+  id: string,
+  patch: PlannedItemPatch
+): Promise<{ plannedItem: PlannedItem }> {
+  return apiFetch(`/api/planned/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deletePlannedItem(id: string): Promise<{ ok: boolean }> {
+  return apiFetch(`/api/planned/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function realizePlannedItem(
+  id: string,
+  payload: RealizePlannedItemPayload = {}
+): Promise<{ transaction: Transaction; plannedItem: PlannedItem }> {
+  return apiFetch(`/api/planned/${encodeURIComponent(id)}/realize`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchPlannedItemTransactions(
+  id: string
+): Promise<{ transactions: Transaction[] }> {
+  return apiFetch(`/api/planned/${encodeURIComponent(id)}/transactions`);
 }
 
 export function fetchFxSettings(refresh = false): Promise<{ fx: FxSnapshot }> {

@@ -10,12 +10,14 @@ import {
   computeSavingsBalance,
   createAccount,
   createCategory,
+  createPlannedItem,
   createRecurringItem,
   createSharedPurchase,
   createTag,
   createTransaction,
   deleteAccount,
   deleteCategory,
+  deletePlannedItem,
   deleteRecurringItem,
   deleteTag,
   deleteTransaction,
@@ -23,19 +25,24 @@ import {
   getFutureProjection,
   listAccountsWithBalances,
   listCategories,
+  listPlannedItems,
   listRecurringItems,
   listTags,
   listTransactions,
+  listTransactionsForPlannedItem,
   loadBootstrapSnapshot,
   payCardStatement,
+  realizePlannedItem,
   reconcileAccountBalance,
   updateAccount,
   updateCategory,
+  updatePlannedItem,
   updateRecurringItem,
   updateTag,
   updateTransaction,
 } from './db';
 import { fxSnapshotToRates, resolveFxSnapshot, saveFxConfig } from './fx';
+import { computePlannerContext } from './planner';
 import type { TelegramUpdate } from './telegram';
 import {
   SUPPORTED_CURRENCIES,
@@ -51,6 +58,9 @@ import {
   type Env,
   type FxSettingsPatch,
   type PayStatementInput,
+  type PlannedItemInput,
+  type PlannedItemPatch,
+  type RealizePlannedItemInput,
   type RecurringItemInput,
   type SharedPurchaseInput,
   type TagPatch,
@@ -200,6 +210,7 @@ app.get('/api/bootstrap', async (c) => {
   const snapshot = await loadBootstrapSnapshot(c.env.DB, {
     from,
     to,
+    today,
     includeMonthlyHistory: true,
   });
   const fx = await resolveFxSnapshot(c.env.DB, {
@@ -218,6 +229,7 @@ app.get('/api/bootstrap', async (c) => {
       basis,
       statementMonth,
       recurringItems: snapshot.recurringItems,
+      plannedItems: snapshot.plannedItems,
       today,
       precomputedAccounts: snapshot.accountsWithBalances,
       precomputedThirdParty: snapshot.thirdParty,
@@ -256,6 +268,16 @@ app.get('/api/bootstrap', async (c) => {
     3,
     fxRates
   );
+  const plannerContext = computePlannerContext({
+    accounts: snapshot.accounts,
+    accountsWithBalances: summary.accounts,
+    transactions: snapshot.transactions,
+    recurringItems: snapshot.recurringItems,
+    plannedItems: snapshot.plannedItems,
+    plannedLinkedRows: snapshot.plannedLinkedRows,
+    currentMonthLiquidTxs: snapshot.currentMonthLiquidTxs,
+    today,
+  });
 
   return c.json({
     month: from.slice(0, 7),
@@ -274,6 +296,8 @@ app.get('/api/bootstrap', async (c) => {
     hasMore,
     referencedTransactions,
     recurringItems: snapshot.recurringItems,
+    plannedItems: snapshot.plannedItems,
+    plannerContext,
     projection,
     cardStatements: summary.card_statements,
     overdueStatements: summary.overdue_card_alerts,
@@ -373,6 +397,7 @@ app.post('/api/transactions', async (c) => {
     budget_month: body.budget_month ?? null,
     third_party_name: body.third_party_name ?? null,
     linked_group_id: body.linked_group_id ?? null,
+    planned_item_id: body.planned_item_id ?? null,
     tags: Array.isArray(body.tags) ? body.tags : undefined,
   });
   return c.json({ transaction: tx }, 201);
@@ -434,6 +459,7 @@ app.post('/api/transactions/shared', async (c) => {
     installments_total: body.installments_total ?? null,
     first_installment_month: body.first_installment_month ?? null,
     statement_month: body.statement_month ?? null,
+    planned_item_id: body.planned_item_id ?? null,
     tags: Array.isArray(body.tags) ? body.tags : undefined,
     source: 'web',
   });
@@ -905,6 +931,150 @@ app.delete('/api/recurring/:id', async (c) => {
   return c.json({ ok: true });
 });
 
+app.get('/api/planned', async (c) => {
+  const items = await listPlannedItems(c.env.DB);
+  return c.json({ plannedItems: items });
+});
+
+app.get('/api/planned/:id/transactions', async (c) => {
+  const id = c.req.param('id');
+  const transactions = await listTransactionsForPlannedItem(c.env.DB, id);
+  if (transactions === null) {
+    return c.json({ error: 'Ítem planeado no encontrado' }, 404);
+  }
+  return c.json({ transactions });
+});
+
+app.post('/api/planned', async (c) => {
+  const body = await c.req.json<Partial<PlannedItemInput>>();
+  if (
+    typeof body.name !== 'string' ||
+    !body.name.trim() ||
+    (body.type !== 'income' && body.type !== 'expense') ||
+    typeof body.amount !== 'number' ||
+    !Number.isFinite(body.amount) ||
+    body.amount <= 0
+  ) {
+    return c.json({ error: 'Datos inválidos para ítem planeado' }, 400);
+  }
+  if (
+    body.currency !== undefined &&
+    body.currency !== null &&
+    body.currency.trim() !== '' &&
+    !normalizeCurrency(body.currency)
+  ) {
+    return c.json({ error: `Moneda inválida. Soportadas: ${SUPPORTED_CURRENCIES.join(', ')}` }, 400);
+  }
+  if (
+    body.target_date !== undefined &&
+    body.target_date !== null &&
+    body.target_date.trim() !== '' &&
+    !isValidIsoDate(body.target_date.trim())
+  ) {
+    return c.json({ error: 'target_date inválida (formato esperado YYYY-MM-DD)' }, 400);
+  }
+
+  const tz = c.env.TIMEZONE || 'America/Argentina/Buenos_Aires';
+  const targetMonth =
+    typeof body.target_month === 'string' && body.target_month.trim()
+      ? body.target_month.trim()
+      : body.target_date && body.target_date.trim()
+        ? body.target_date.trim().slice(0, 7)
+        : currentMonthInTimezone(tz);
+
+  if (!isValidYearMonth(targetMonth)) {
+    return c.json({ error: 'target_month inválido (formato esperado YYYY-MM)' }, 400);
+  }
+
+  const plannedItem = await createPlannedItem(c.env.DB, {
+    name: body.name.trim(),
+    type: body.type,
+    amount: body.amount,
+    currency: body.currency,
+    target_month: targetMonth,
+    target_date: body.target_date ?? null,
+    account_id: body.account_id ?? null,
+    category_id: body.category_id ?? null,
+    enabled: body.enabled ?? 1,
+    status: body.status ?? 'planned',
+    notes: body.notes ?? null,
+  });
+  return c.json({ plannedItem }, 201);
+});
+
+app.patch('/api/planned/:id', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json<PlannedItemPatch>();
+  if (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim())) {
+    return c.json({ error: 'El nombre es obligatorio' }, 400);
+  }
+  if (
+    body.type !== undefined &&
+    body.type !== 'income' &&
+    body.type !== 'expense'
+  ) {
+    return c.json({ error: 'El tipo debe ser income o expense' }, 400);
+  }
+  if (
+    body.amount !== undefined &&
+    (typeof body.amount !== 'number' || !Number.isFinite(body.amount) || body.amount <= 0)
+  ) {
+    return c.json({ error: 'El monto debe ser mayor a 0' }, 400);
+  }
+  if (
+    body.enabled !== undefined &&
+    body.enabled !== 0 &&
+    body.enabled !== 1
+  ) {
+    return c.json({ error: 'enabled debe ser 0 o 1' }, 400);
+  }
+  if (
+    body.status !== undefined &&
+    body.status !== 'planned' &&
+    body.status !== 'completed'
+  ) {
+    return c.json({ error: 'status inválido (planned o completed)' }, 400);
+  }
+
+  const updated = await updatePlannedItem(c.env.DB, id, body);
+  if (!updated) {
+    return c.json({ error: 'Ítem planeado no encontrado' }, 404);
+  }
+  return c.json({ plannedItem: updated });
+});
+
+app.delete('/api/planned/:id', async (c) => {
+  const id = c.req.param('id');
+  const ok = await deletePlannedItem(c.env.DB, id);
+  if (!ok) {
+    return c.json({ error: 'Ítem planeado no encontrado' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+app.post('/api/planned/:id/realize', async (c) => {
+  const id = c.req.param('id');
+  let body: RealizePlannedItemInput = {};
+  const contentLength = c.req.header('content-length');
+  if (contentLength !== '0') {
+    try {
+      const parsed = await c.req.json<RealizePlannedItemInput>();
+      if (parsed && typeof parsed === 'object') {
+        body = parsed;
+      }
+    } catch {
+      // Allow empty body on realize endpoint
+      body = {};
+    }
+  }
+  const tz = c.env.TIMEZONE || 'America/Argentina/Buenos_Aires';
+  const result = await realizePlannedItem(c.env.DB, id, body, tz);
+  if (!result) {
+    return c.json({ error: 'Ítem planeado no encontrado' }, 404);
+  }
+  return c.json(result, 201);
+});
+
 app.get('/api/settings/fx', async (c) => {
   const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
   const fx = await resolveFxSnapshot(c.env.DB, { forceRefresh: refresh });
@@ -951,14 +1121,16 @@ app.get('/api/export.csv', async (c) => {
     throw new ValidationError('Rango de fechas inválido: from no puede ser posterior a to');
   }
 
-  const [txs, accounts, categories] = await Promise.all([
+  const [txs, accounts, categories, plannedItems] = await Promise.all([
     listTransactions(c.env.DB, { month, from, to, limit: 2500 }),
     listAccountsWithBalances(c.env.DB),
     listCategories(c.env.DB),
+    listPlannedItems(c.env.DB),
   ]);
 
   const accMap = new Map(accounts.map((a) => [a.id, a.name]));
   const catMap = new Map(categories.map((cat) => [cat.id, cat.name]));
+  const planMap = new Map(plannedItems.map((p) => [p.id, p.name]));
 
   const csvEscape = (v: string | number | null | undefined) => {
     if (typeof v === 'number') {
@@ -982,9 +1154,11 @@ app.get('/api/export.csv', async (c) => {
     'Moneda',
     'Cuenta',
     'Cuenta Destino',
+    'Monto Recibido',
     'Categoría',
     'Descripción',
     'Etiquetas',
+    'Plan',
     'Cuotas',
     'Mes Resumen',
     'Mes Contable',
@@ -998,9 +1172,11 @@ app.get('/api/export.csv', async (c) => {
     tx.currency,
     accMap.get(tx.account_id) ?? tx.account_id,
     tx.to_account_id ? (accMap.get(tx.to_account_id) ?? tx.to_account_id) : '',
+    tx.to_amount ?? '',
     tx.category_id ? (catMap.get(tx.category_id) ?? tx.category_id) : '',
     tx.description,
     tx.tags.join('|'),
+    tx.planned_item_id ? (planMap.get(tx.planned_item_id) ?? tx.planned_item_id) : '',
     tx.installments_total ?? '',
     tx.statement_month ?? '',
     tx.budget_month ?? '',
