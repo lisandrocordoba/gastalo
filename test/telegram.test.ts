@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createAccount,
   createCategory,
+  createPlannedItem,
   createRecurringItem,
   createTransaction,
   getTransactionById,
@@ -554,6 +555,121 @@ describe('Telegram webhook handler integration', () => {
       const allTagsInDb = await listTags(db);
       const legacyRelated = allTagsInDb.filter((t) => t.id.startsWith('legacy_etiqueta'));
       expect(legacyRelated.map((t) => t.id)).toEqual([longTagId]);
+    });
+
+    it('links expenses to active planned items via Gemini auto-match and planm/plan inline callbacks', async () => {
+      const acc = await createAccount(db, {
+        name: 'Wallet',
+        type: 'wallet',
+        currency: 'ARS',
+        is_default: 1,
+      });
+      const planTrip = await createPlannedItem(db, {
+        name: 'Finde largo costa',
+        type: 'expense',
+        amount: 300000,
+        currency: 'ARS',
+        target_month: '2026-12',
+      });
+      const planOther = await createPlannedItem(db, {
+        name: 'Regalos fin de año',
+        type: 'expense',
+        amount: 120000,
+        currency: 'ARS',
+        target_month: '2026-12',
+      });
+
+      // 1. Gemini parses text and links directly to planTrip
+      mockInteractionsCreate.mockResolvedValueOnce({
+        output_text: JSON.stringify({
+          intent: 'record',
+          transactions: [
+            {
+              type: 'expense',
+              amount: 42000,
+              currency: 'ARS',
+              account_id: acc.id,
+              category_id: 'viajes',
+              description: 'Nafta ruta',
+              occurred_at: '2026-12-06',
+              planned_item_id: planTrip.id,
+            },
+          ],
+          operations: [],
+        }),
+      });
+
+      await handleTelegramUpdate(env, {
+        update_id: 240,
+        message: {
+          message_id: 7001,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          text: 'gaste 42k de nafta para el finde largo costa',
+        },
+      });
+
+      // Verify prompt included active plans and response shows 📌 Plan + inline button
+      const geminiPrompt = JSON.stringify(mockInteractionsCreate.mock.calls[0][0]);
+      expect(geminiPrompt).toContain(planTrip.id);
+      const sentBody = tgCalls.find((c) => c.method === 'sendMessage')?.body;
+      expect(String(sentBody?.text ?? '')).toContain('Plan:</b> 📌 Finde largo costa');
+      const sentMarkup = sentBody?.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      };
+      const planMenuBtn = sentMarkup.inline_keyboard
+        .flat()
+        .find((b) => b.callback_data?.startsWith('planm:'));
+      expect(planMenuBtn).toBeDefined();
+      const txId = planMenuBtn!.callback_data!.split(':')[1];
+      expect((await getTransactionById(db, txId))?.planned_item_id).toBe(planTrip.id);
+
+      // 2. Open plan menu (planm) and switch to planOther
+      tgCalls.length = 0;
+      await handleTelegramUpdate(env, {
+        update_id: 241,
+        callback_query: {
+          id: 'cb_planm',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 7002, chat: { id: ALLOWED_USER_NUM } },
+          data: `planm:${txId}`,
+        },
+      });
+      const menuBody = tgCalls.find((c) => c.method === 'editMessageText')?.body;
+      expect(String(menuBody?.text ?? '')).toContain('Asociar movimiento a un plan / presupuesto');
+
+      tgCalls.length = 0;
+      await handleTelegramUpdate(env, {
+        update_id: 242,
+        callback_query: {
+          id: 'cb_plan_switch',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 7002, chat: { id: ALLOWED_USER_NUM } },
+          data: `plan:${txId}:${planOther.id}`,
+        },
+      });
+      expect((await getTransactionById(db, txId))?.planned_item_id).toBe(planOther.id);
+      const switchedText = String(
+        tgCalls.find((c) => c.method === 'editMessageText')?.body?.text ?? ''
+      );
+      expect(switchedText).toContain('Plan:</b> 📌 Regalos fin de año');
+
+      // 3. Unlink via plan:<txId>:none
+      tgCalls.length = 0;
+      await handleTelegramUpdate(env, {
+        update_id: 243,
+        callback_query: {
+          id: 'cb_plan_none',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 7002, chat: { id: ALLOWED_USER_NUM } },
+          data: `plan:${txId}:none`,
+        },
+      });
+      expect((await getTransactionById(db, txId))?.planned_item_id).toBeNull();
+      const unlinkedText = String(
+        tgCalls.find((c) => c.method === 'editMessageText')?.body?.text ?? ''
+      );
+      expect(unlinkedText).not.toContain('Plan:</b>');
     });
   });
 
@@ -1226,6 +1342,132 @@ describe('Telegram webhook handler integration', () => {
         },
       });
       expect(String(tgCalls.at(-1)?.body?.text ?? '')).toContain('Lote cancelado');
+    });
+  });
+
+  describe('hardening: plan visibility in /ultimos & queries and incompatible account callback guards', () => {
+    it('shows linked plan badge in /ultimos, includes plans & real spend in Gemini query context, and blocks incompatible card moves in accm/acc', async () => {
+      const wallet = await createAccount(db, {
+        name: 'Billetera ARS',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 300000,
+        is_default: 1,
+      });
+      const card = await createAccount(db, {
+        name: 'Tarjeta Visa',
+        type: 'credit_card',
+        currency: 'ARS',
+        due_day: 10,
+      });
+      const currentMonth = currentMonthInTimezone(TIMEZONE);
+      const plan = await createPlannedItem(db, {
+        name: 'Escapada costa',
+        type: 'expense',
+        amount: 250000,
+        currency: 'ARS',
+        target_month: currentMonth,
+        category_id: 'viajes',
+      });
+
+      await createTransaction(db, {
+        type: 'expense',
+        amount: 95000,
+        account_id: wallet.id,
+        category_id: 'auto',
+        description: 'Combustible ruta',
+        occurred_at: `${currentMonth}-06`,
+        source: 'telegram_text',
+        planned_item_id: plan.id,
+      });
+
+      const incomeTx = await createTransaction(db, {
+        type: 'income',
+        amount: 500000,
+        account_id: wallet.id,
+        category_id: 'sueldo',
+        description: 'Sueldo mensual',
+        occurred_at: `${currentMonth}-02`,
+        source: 'telegram_text',
+      });
+
+      // 1. /ultimos displays 📌 plan name
+      await handleTelegramUpdate(env, {
+        update_id: 601,
+        message: {
+          message_id: 9601,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          text: '/ultimos',
+        },
+      });
+      const ultimosText = String(tgCalls.find((c) => c.method === 'sendMessage')?.body?.text ?? '');
+      expect(ultimosText).toContain('Combustible ruta');
+      expect(ultimosText).toContain('📌 Escapada costa');
+
+      // 2. query intent forwards active plans + linked totals into answerFinancialQuery prompt
+      tgCalls.length = 0;
+      mockInteractionsCreate
+        .mockResolvedValueOnce({
+          output_text: JSON.stringify({
+            intent: 'query',
+            transcribed_query: '¿Cuánto gasté en la escapada costa?',
+            query_month: currentMonth,
+            transactions: [],
+          }),
+        })
+        .mockResolvedValueOnce({
+          output_text: 'Llevás gastados $ 95.000 de $ 250.000 en Escapada costa.',
+        });
+
+      await handleTelegramUpdate(env, {
+        update_id: 602,
+        message: {
+          message_id: 9602,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          text: '¿Cuánto gasté en la escapada costa?',
+        },
+      });
+      expect(mockInteractionsCreate).toHaveBeenCalledTimes(2);
+      const queryPrompt = JSON.stringify(mockInteractionsCreate.mock.calls[1][0]);
+      expect(queryPrompt).toContain('Planes y presupuestos:');
+      expect(queryPrompt).toContain('Escapada costa');
+      expect(queryPrompt).toContain('$ 95.000');
+      expect(queryPrompt).toContain('plan:Escapada costa');
+
+      // 3. accm: omits credit_card for income tx, and direct acc: rejects assigning card to income tx
+      tgCalls.length = 0;
+      await handleTelegramUpdate(env, {
+        update_id: 603,
+        callback_query: {
+          id: 'cb_accm_inc',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 9610, chat: { id: ALLOWED_USER_NUM } },
+          data: `accm:${incomeTx.id}`,
+        },
+      });
+      const accMenuMarkup = JSON.stringify(
+        tgCalls.find((c) => c.method === 'editMessageText')?.body?.reply_markup ?? {}
+      );
+      expect(accMenuMarkup).toContain('Billetera ARS');
+      expect(accMenuMarkup).not.toContain('Tarjeta Visa');
+
+      tgCalls.length = 0;
+      await handleTelegramUpdate(env, {
+        update_id: 604,
+        callback_query: {
+          id: 'cb_acc_bad',
+          from: { id: ALLOWED_USER_NUM },
+          message: { message_id: 9610, chat: { id: ALLOWED_USER_NUM } },
+          data: `acc:${incomeTx.id}:${card.id}`,
+        },
+      });
+      const cbAlert = String(
+        tgCalls.find((c) => c.method === 'answerCallbackQuery')?.body?.text ?? ''
+      );
+      expect(cbAlert).toContain('tarjeta');
+      expect((await getTransactionById(db, incomeTx.id))?.account_id).toBe(wallet.id);
     });
   });
 });

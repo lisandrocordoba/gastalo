@@ -14,6 +14,7 @@ import {
   Scale,
   Search,
   SlidersHorizontal,
+  Target,
   Trash2,
   TrendingUp,
   Users,
@@ -30,6 +31,7 @@ import type {
   AccountWithBalance,
   Category,
   PaidStatementItem,
+  PlannedItem,
   Tag,
   Transaction,
   TransactionType,
@@ -51,6 +53,9 @@ interface Props {
   accounts: AccountWithBalance[];
   categories: Category[];
   tags: Tag[];
+  plannedItems?: PlannedItem[];
+  groupByPlanCategory?: boolean;
+  onToggleGroupByPlanCategory?: (next: boolean) => void;
   selectedAccount: string;
   onSelectAccount: (accountId: string) => void;
   selectedCategory: string;
@@ -152,6 +157,9 @@ export function TransactionList({
   accounts,
   categories,
   tags,
+  plannedItems = [],
+  groupByPlanCategory = true,
+  onToggleGroupByPlanCategory,
   selectedAccount,
   onSelectAccount,
   selectedCategory,
@@ -195,6 +203,14 @@ export function TransactionList({
   );
   const catMap = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
   const tagMap = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags]);
+  const plannedMap = useMemo(() => new Map(plannedItems.map((p) => [p.id, p])), [plannedItems]);
+  const planCategoryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of plannedItems) {
+      if (p.category_id) map.set(p.id, p.category_id);
+    }
+    return map;
+  }, [plannedItems]);
   const sourceTxById = useMemo(
     () => new Map([...referencedTransactions, ...transactions].map((tx) => [tx.id, tx])),
     [referencedTransactions, transactions]
@@ -232,6 +248,8 @@ export function TransactionList({
     const base = filterTransactions(transactions, {
       cardAccountIds,
       accountCurrencyMap,
+      planCategoryMap,
+      groupByPlanCategory,
       cardPurchasesOnly,
       savingsOnly,
       selectedAccount,
@@ -247,6 +265,8 @@ export function TransactionList({
     savingsOnly,
     cardAccountIds,
     accountCurrencyMap,
+    planCategoryMap,
+    groupByPlanCategory,
     selectedAccount,
     selectedCategory,
     typeFilter,
@@ -258,6 +278,8 @@ export function TransactionList({
   const filteredStatementItems = useMemo(
     () =>
       filterPaidStatementItems(paidStatementItems, {
+        planCategoryMap,
+        groupByPlanCategory,
         cardPurchasesOnly,
         savingsOnly,
         selectedAccount,
@@ -268,6 +290,8 @@ export function TransactionList({
       }),
     [
       paidStatementItems,
+      planCategoryMap,
+      groupByPlanCategory,
       cardPurchasesOnly,
       savingsOnly,
       selectedAccount,
@@ -371,6 +395,26 @@ export function TransactionList({
                   ? `${selectedCategoryObj.icon} ${selectedCategoryObj.name}`
                   : selectedCategory}
                 <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {selectedCategory && planCategoryMap.size > 0 && onToggleGroupByPlanCategory && (
+              <button
+                type="button"
+                aria-pressed={groupByPlanCategory}
+                onClick={() => onToggleGroupByPlanCategory(!groupByPlanCategory)}
+                title={
+                  groupByPlanCategory
+                    ? 'Filtrando gastos de planes según la categoría del plan · Tocá para filtrar por rubro interno'
+                    : 'Filtrando por rubro interno de cada movimiento · Tocá para agrupar por categoría del plan'
+                }
+                className={`inline-flex min-h-[32px] items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium transition ${
+                  groupByPlanCategory
+                    ? 'border-[var(--filter-border)] bg-[var(--filter-surface)] text-[var(--filter-ink)]'
+                    : 'border-white/12 bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:border-white/25 hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Target className="h-3 w-3" aria-hidden="true" />
+                {groupByPlanCategory ? 'Planes agrupados' : 'Rubro interno'}
               </button>
             )}
             {selectedTag && (
@@ -538,6 +582,27 @@ export function TransactionList({
                 </option>
               ))}
             </select>
+
+            {planCategoryMap.size > 0 && onToggleGroupByPlanCategory && (
+              <div className="col-span-full flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-[#0b0d10] px-3 py-2 text-xs">
+                <span className="text-[var(--text-secondary)]">
+                  Al filtrar por categoría, los gastos vinculados a planes se evalúan por:
+                </span>
+                <button
+                  type="button"
+                  aria-pressed={groupByPlanCategory}
+                  onClick={() => onToggleGroupByPlanCategory(!groupByPlanCategory)}
+                  className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                    groupByPlanCategory
+                      ? 'border-[var(--filter-border)] bg-[var(--filter-surface)] text-[var(--filter-ink)]'
+                      : 'border-white/12 bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:border-white/25 hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Target className="h-3.5 w-3.5" aria-hidden="true" />
+                  {groupByPlanCategory ? 'Planes agrupados' : 'Rubro interno'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -583,6 +648,7 @@ export function TransactionList({
                 const acc = accMap.get(tx.account_id);
                 const toAcc = tx.to_account_id ? accMap.get(tx.to_account_id) : null;
                 const cat = tx.category_id ? catMap.get(tx.category_id) : null;
+                const linkedPlan = tx.planned_item_id ? plannedMap.get(tx.planned_item_id) : null;
                 const amountDisplay = formatTransactionAmountDisplay(tx, toAcc?.currency);
 
                 return (
@@ -635,6 +701,12 @@ export function TransactionList({
                             <span className="inline-flex items-center gap-1 rounded-md border border-[var(--third-party-border)] bg-[var(--third-party-surface)] px-2 py-0.5 text-xs font-medium text-[var(--third-party)]">
                               <Users className="h-3 w-3" aria-hidden="true" />
                               {tx.third_party_name}
+                            </span>
+                          ) : null}
+                          {linkedPlan ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--filter-border)] bg-[var(--filter-surface)] px-2 py-0.5 text-xs font-medium text-[var(--filter-ink)]">
+                              <Target className="h-3 w-3" aria-hidden="true" />
+                              {linkedPlan.name}
                             </span>
                           ) : null}
                         </div>
@@ -787,6 +859,9 @@ export function TransactionList({
                   {filteredStatementItems.map((item) => {
                     const cardAcc = accMap.get(item.card_account_id);
                     const cat = item.category_id ? catMap.get(item.category_id) : null;
+                    const linkedPlan = item.planned_item_id
+                      ? plannedMap.get(item.planned_item_id)
+                      : null;
                     const sourceTx = sourceTxById.get(item.transaction_id);
 
                     return (
@@ -824,6 +899,12 @@ export function TransactionList({
                               <span className="rounded-md border border-white/15 bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-subtle)] tabular-nums">
                                 Resumen {formatMonthEs(item.statement_month)}
                               </span>
+                              {linkedPlan ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-[var(--filter-border)] bg-[var(--filter-surface)] px-2 py-0.5 text-xs font-medium text-[var(--filter-ink)]">
+                                  <Target className="h-3 w-3" aria-hidden="true" />
+                                  {linkedPlan.name}
+                                </span>
+                              ) : null}
                             </div>
 
                             <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-[#a1a9b8]">

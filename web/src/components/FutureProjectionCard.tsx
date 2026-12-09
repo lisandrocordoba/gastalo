@@ -53,7 +53,9 @@ export function FutureProjectionCard({
   );
   const covered = projection.next_month_coverage_delta >= 0;
   const projectionTitle = buildProjectionTitle(accounts);
-  const activeRecurringCount = recurringItems.filter((r) => r.active === 1).length;
+  const activeRecurringCount = recurringItems.filter(
+    (r) => r.active === 1 && r.type !== 'income'
+  ).length;
   const accMap = new Map(accounts.map((a) => [a.id, a]));
   const activeMonthRecurring = activeMonth?.recurring ?? [];
   const activeMonthHasRecurring =

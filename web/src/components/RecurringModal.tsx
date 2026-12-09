@@ -6,6 +6,7 @@ import { Modal } from './Modal';
 
 export interface RecurringPayload {
   name: string;
+  type: 'expense' | 'income';
   amount: number;
   currency: string;
   account_id: string;
@@ -41,19 +42,27 @@ export function RecurringModal({
   onDelete,
 }: Props) {
   const expenseCategories = categories.filter((c) => c.type === 'expense' || c.type === 'both');
+  const incomeCategories = categories.filter((c) => c.type === 'income' || c.type === 'both');
+  const liquidAccounts = accounts.filter((a) => a.type !== 'credit_card');
   const fallbackAccountId =
     accounts.find((a) => a.is_default === 1 && a.type !== 'credit_card')?.id ??
+    liquidAccounts[0]?.id ??
     accounts[0]?.id ??
     '';
-  const fallbackCategoryId =
+  const fallbackExpenseCategoryId =
     expenseCategories.find((c) => c.id === 'suscripciones')?.id ??
     expenseCategories[0]?.id ??
     '';
+  const fallbackIncomeCategoryId =
+    incomeCategories.find((c) => c.id === 'sueldo')?.id ??
+    incomeCategories[0]?.id ??
+    '';
 
+  const [itemType, setItemType] = useState<'expense' | 'income'>('expense');
   const [name, setName] = useState('');
   const [amount, setAmount] = useState('');
   const [accountId, setAccountId] = useState(fallbackAccountId);
-  const [categoryId, setCategoryId] = useState(fallbackCategoryId);
+  const [categoryId, setCategoryId] = useState(fallbackExpenseCategoryId);
   const [startMonth, setStartMonth] = useState(defaultStartMonth);
   const [dayOfMonth, setDayOfMonth] = useState('');
   const [active, setActive] = useState(true);
@@ -91,12 +100,15 @@ export function RecurringModal({
     setConfirmDeleteOpen(false);
     setConfirmDiscard(false);
     if (editing) {
+      const nextType: 'expense' | 'income' = editing.type === 'income' ? 'income' : 'expense';
       const nextAmount = String(editing.amount);
       const nextAccId = editing.account_id || fallbackAccountId;
-      const nextCatId = editing.category_id ?? fallbackCategoryId;
+      const fallbackCat = nextType === 'income' ? fallbackIncomeCategoryId : fallbackExpenseCategoryId;
+      const nextCatId = editing.category_id ?? fallbackCat;
       const nextStart = editing.start_month ?? '';
       const nextDay = editing.day_of_month ? String(editing.day_of_month) : '';
       const nextActive = editing.active === 1;
+      setItemType(nextType);
       setName(editing.name);
       setAmount(nextAmount);
       setAccountId(nextAccId);
@@ -105,6 +117,7 @@ export function RecurringModal({
       setDayOfMonth(nextDay);
       setActive(nextActive);
       initialDraftRef.current = JSON.stringify({
+        itemType: nextType,
         name: editing.name,
         amount: nextAmount,
         accountId: nextAccId,
@@ -118,18 +131,20 @@ export function RecurringModal({
         defaultAccountId && accounts.some((a) => a.id === defaultAccountId)
           ? defaultAccountId
           : fallbackAccountId;
+      setItemType('expense');
       setName('');
       setAmount('');
       setAccountId(targetAccId);
-      setCategoryId(fallbackCategoryId);
+      setCategoryId(fallbackExpenseCategoryId);
       setStartMonth(defaultStartMonth);
       setDayOfMonth('');
       setActive(true);
       initialDraftRef.current = JSON.stringify({
+        itemType: 'expense',
         name: '',
         amount: '',
         accountId: targetAccId,
-        categoryId: fallbackCategoryId,
+        categoryId: fallbackExpenseCategoryId,
         startMonth: defaultStartMonth,
         dayOfMonth: '',
         active: true,
@@ -142,10 +157,12 @@ export function RecurringModal({
     defaultStartMonth,
     accounts,
     fallbackAccountId,
-    fallbackCategoryId,
+    fallbackExpenseCategoryId,
+    fallbackIncomeCategoryId,
   ]);
 
   const currentDraft = JSON.stringify({
+    itemType,
     name,
     amount,
     accountId,
@@ -167,24 +184,49 @@ export function RecurringModal({
     onClose();
   };
 
-  const chosenAcc = accounts.find((a) => a.id === accountId);
+  const isIncome = itemType === 'income';
+  const selectableAccounts = isIncome ? liquidAccounts : accounts;
+  const selectableCategories = isIncome ? incomeCategories : expenseCategories;
+  const chosenAcc = selectableAccounts.find((a) => a.id === accountId) ?? accounts.find((a) => a.id === accountId);
   const chosenCurrency = chosenAcc?.currency ?? editing?.currency ?? 'ARS';
-  const isCreditCard = chosenAcc?.type === 'credit_card';
+  const isCreditCard = !isIncome && chosenAcc?.type === 'credit_card';
+
+  const handleTypeChange = (nextType: 'expense' | 'income') => {
+    setItemType(nextType);
+    const nextAccs = nextType === 'income' ? liquidAccounts : accounts;
+    if (!nextAccs.some((a) => a.id === accountId)) {
+      setAccountId(nextAccs[0]?.id ?? '');
+    }
+    const nextCats = nextType === 'income' ? incomeCategories : expenseCategories;
+    if (!nextCats.some((c) => c.id === categoryId)) {
+      setCategoryId(
+        nextType === 'income' ? fallbackIncomeCategoryId : fallbackExpenseCategoryId
+      );
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = name.trim();
     const numAmount = Number(amount);
     if (!cleanName) {
-      setError('Ingresá un nombre para el gasto fijo o suscripción.');
+      setError(
+        isIncome
+          ? 'Ingresá un nombre para el ingreso fijo.'
+          : 'Ingresá un nombre para el gasto fijo o suscripción.'
+      );
       return;
     }
     if (!Number.isFinite(numAmount) || numAmount <= 0) {
       setError('Ingresá un monto válido mayor a 0.');
       return;
     }
-    if (!accountId) {
-      setError('Seleccioná una cuenta o tarjeta.');
+    if (!accountId || !selectableAccounts.some((a) => a.id === accountId)) {
+      setError(
+        isIncome
+          ? 'Seleccioná una cuenta líquida para el ingreso fijo.'
+          : 'Seleccioná una cuenta o tarjeta.'
+      );
       return;
     }
 
@@ -205,6 +247,7 @@ export function RecurringModal({
     try {
       const payload: RecurringPayload = {
         name: cleanName,
+        type: itemType,
         amount: numAmount,
         currency: chosenCurrency,
         account_id: accountId,
@@ -220,7 +263,7 @@ export function RecurringModal({
       }
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo guardar el gasto fijo');
+      setError(err instanceof Error ? err.message : 'No se pudo guardar el registro fijo');
     } finally {
       setSaving(false);
     }
@@ -247,9 +290,49 @@ export function RecurringModal({
       <Modal
         open={open}
         onClose={requestClose}
-        title={editing ? `Editar: ${editing.name}` : 'Nuevo gasto fijo / suscripción'}
+        title={
+          editing
+            ? `Editar: ${editing.name}`
+            : isIncome
+              ? 'Nuevo ingreso fijo mensual'
+              : 'Nuevo gasto fijo / suscripción'
+        }
       >
         <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
+          <div
+            role="radiogroup"
+            aria-label="Tipo de registro fijo"
+            className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-[#0b0d10] p-1"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!isIncome}
+              onClick={() => handleTypeChange('expense')}
+              className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                !isIncome
+                  ? 'bg-[#171b22] text-[#f3f5f8] shadow-sm'
+                  : 'text-[#8b95a7] hover:text-[#d3dae6]'
+              }`}
+            >
+              Gasto fijo
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isIncome}
+              disabled={liquidAccounts.length === 0}
+              onClick={() => handleTypeChange('income')}
+              className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                isIncome
+                  ? 'bg-emerald-400/15 text-[#34d399]'
+                  : 'text-[#8b95a7] hover:text-[#d3dae6]'
+              }`}
+            >
+              Ingreso fijo
+            </button>
+          </div>
+
           <div>
             <label htmlFor={nameId} className="mb-1 block text-xs font-medium text-[#a1a9b8]">
               Nombre
@@ -263,7 +346,11 @@ export function RecurringModal({
               aria-describedby={error ? errorId : undefined}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Ej: Internet, Gimnasio, Streaming..."
+              placeholder={
+                isIncome
+                  ? 'Ej: Sueldo, Honorarios, Alquiler cobrado...'
+                  : 'Ej: Internet, Gimnasio, Streaming...'
+              }
               className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-3 py-2 text-sm text-[#f3f5f8] placeholder:text-[#8b95a7] focus:border-[var(--filter-accent)]"
             />
           </div>
@@ -274,7 +361,7 @@ export function RecurringModal({
                 htmlFor={accountFieldId}
                 className="mb-1 block text-xs font-medium text-[#a1a9b8]"
               >
-                Cuenta o tarjeta
+                {isIncome ? 'Cuenta donde cobrás' : 'Cuenta o tarjeta'}
               </label>
               <select
                 id={accountFieldId}
@@ -282,7 +369,7 @@ export function RecurringModal({
                 onChange={(e) => setAccountId(e.target.value)}
                 className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
               >
-                {accounts.map((a) => (
+                {selectableAccounts.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.name} ({a.currency})
                   </option>
@@ -326,7 +413,7 @@ export function RecurringModal({
               onChange={(e) => setCategoryId(e.target.value)}
               className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
             >
-              {expenseCategories.map((c) => (
+              {selectableCategories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.icon} {c.name}
                 </option>
@@ -356,7 +443,11 @@ export function RecurringModal({
                 htmlFor={dayOfMonthFieldId}
                 className="mb-1 block text-xs font-medium text-[#a1a9b8]"
               >
-                {isCreditCard ? 'Día aprox. de cobro (opc.)' : 'Día de vencimiento (opc.)'}
+                {isIncome
+                  ? 'Día aprox. de cobro (opc.)'
+                  : isCreditCard
+                    ? 'Día aprox. de cobro (opc.)'
+                    : 'Día de vencimiento (opc.)'}
               </label>
               <input
                 id={dayOfMonthFieldId}
@@ -471,10 +562,10 @@ export function RecurringModal({
 
       <ConfirmDialog
         open={confirmDeleteOpen}
-        title="Eliminar gasto fijo"
+        title={editing?.type === 'income' ? 'Eliminar ingreso fijo' : 'Eliminar gasto fijo'}
         message={
           editing
-            ? `¿Eliminar "${editing.name}"? Los pagos ya registrados en el historial no se borran.`
+            ? `¿Eliminar "${editing.name}"? Los movimientos ya registrados en el historial no se borran.`
             : ''
         }
         confirmLabel="Eliminar"

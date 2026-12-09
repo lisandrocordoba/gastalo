@@ -5,11 +5,13 @@ import type {
   Category,
   Env,
   OverdueCardAlert,
+  PlannedItem,
   Tag,
   Transaction,
 } from './types';
 import {
   ConflictError,
+  ValidationError,
   createAccount,
   createCategory,
   createRecurringItem,
@@ -26,6 +28,8 @@ import {
   getTransactionById,
   listAccountsWithBalances,
   listCategories,
+  listPlannedItems,
+  listPlannedLinkedTotals,
   listRecurringItems,
   listTags,
   listTransactions,
@@ -278,7 +282,7 @@ function findSavingsAccount(
 function mainTxKeyboard(
   tx: Transaction,
   accounts: AccountWithBalance[],
-  options: { movedToReservas?: boolean } = {}
+  options: { movedToReservas?: boolean; plannedItems?: PlannedItem[] } = {}
 ): InlineButton[][] {
   const row1: InlineButton[] = [{ text: '✅ OK', callback_data: `ok:${tx.id}` }];
   if (tx.type === 'expense' || tx.type === 'income') {
@@ -291,6 +295,21 @@ function mainTxKeyboard(
   ];
 
   const rows: InlineButton[][] = [row1, row2];
+
+  if (tx.type === 'expense' || tx.type === 'income') {
+    const hasMatchingPlan = Boolean(
+      tx.planned_item_id ||
+        (options.plannedItems ?? []).some((p) => p.status === 'planned' && p.type === tx.type)
+    );
+    if (hasMatchingPlan) {
+      rows.push([
+        {
+          text: tx.planned_item_id ? '📌 Cambiar plan' : '📌 Asociar a plan',
+          callback_data: `planm:${tx.id}`,
+        },
+      ]);
+    }
+  }
 
   const savingsAcc = findSavingsAccount(accounts, tx.account_id, tx.currency);
   if (tx.type === 'third_party_repayment' && savingsAcc && !options.movedToReservas) {
@@ -324,10 +343,12 @@ function formatTransactionMessage(
   tx: Transaction,
   accounts: AccountWithBalance[],
   categories: Category[],
-  statusLine?: string
+  statusLine?: string,
+  plannedItems: PlannedItem[] = []
 ): string {
   const accMap = new Map(accounts.map((a) => [a.id, a]));
   const catMap = new Map(categories.map((c) => [c.id, c]));
+  const planMap = new Map(plannedItems.map((p) => [p.id, p]));
 
   const fromAcc = accMap.get(tx.account_id)?.name ?? tx.account_id;
   const toAccObj = tx.to_account_id ? accMap.get(tx.to_account_id) : undefined;
@@ -366,6 +387,11 @@ function formatTransactionMessage(
 
   if (tx.tags.length > 0) {
     lines.push(`• <b>Etiquetas:</b> ${tx.tags.map((t) => `#${escapeHtml(t)}`).join(' ')}`);
+  }
+
+  if (tx.planned_item_id) {
+    const plan = planMap.get(tx.planned_item_id);
+    lines.push(`• <b>Plan:</b> 📌 ${escapeHtml(plan?.name ?? tx.planned_item_id)}`);
   }
 
   lines.push(`• <b>Fecha:</b> ${tx.occurred_at}`);
@@ -897,10 +923,11 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
   }
 
   if (cmd === '/ultimos') {
-    const [txs, accounts, categories] = await Promise.all([
+    const [txs, accounts, categories, plannedItems] = await Promise.all([
       listTransactions(env.DB, { limit: 5 }),
       listAccountsWithBalances(env.DB),
       listCategories(env.DB),
+      listPlannedItems(env.DB),
     ]);
     if (txs.length === 0) {
       await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Todavía no hay movimientos cargados.');
@@ -908,6 +935,7 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
     }
     const accMap = new Map(accounts.map((a) => [a.id, a.name]));
     const catMap = new Map(categories.map((c) => [c.id, `${c.icon} ${c.name}`]));
+    const planMap = new Map(plannedItems.map((p) => [p.id, p.name]));
 
     const lines = ['🕒 <b>Últimos movimientos</b>\n'];
     for (const tx of txs) {
@@ -924,8 +952,10 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
           ? `${accMap.get(tx.account_id) ?? tx.account_id} → ${accMap.get(tx.to_account_id ?? '') ?? ''}`
           : `${catMap.get(tx.category_id ?? '') ?? tx.type} · ${accMap.get(tx.account_id) ?? tx.account_id}`;
       const tagStr = tx.tags.length > 0 ? ` · ${tx.tags.map((t) => `#${t}`).join(' ')}` : '';
+      const planName = tx.planned_item_id ? planMap.get(tx.planned_item_id) : undefined;
+      const planStr = planName ? ` · 📌 ${planName}` : '';
       lines.push(
-        `${sign} <b>${formatCurrency(tx.amount, tx.currency)}</b> — ${escapeHtml(tx.description)}\n   <i>${tx.occurred_at} · ${escapeHtml(label)}${escapeHtml(tagStr)}</i>`
+        `${sign} <b>${formatCurrency(tx.amount, tx.currency)}</b> — ${escapeHtml(tx.description)}\n   <i>${tx.occurred_at} · ${escapeHtml(label)}${escapeHtml(tagStr)}${escapeHtml(planStr)}</i>`
       );
     }
     await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
@@ -1108,7 +1138,10 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
       tags: ex.suggested_tags,
     });
     await deleteTelegramBatchDraft(env.DB, txId);
-    const updatedAccounts = await listAccountsWithBalances(env.DB);
+    const [updatedAccounts, plannedItems] = await Promise.all([
+      listAccountsWithBalances(env.DB),
+      listPlannedItems(env.DB),
+    ]);
     await editMessageText(
       token,
       msg.chat.id,
@@ -1117,26 +1150,28 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
         created,
         updatedAccounts,
         categories,
-        `🧮 <i>Agrupado desde ${draft.photo_count} ${draft.photo_count === 1 ? 'captura' : 'capturas'} (${ex.included_count} ítems)</i>`
+        `🧮 <i>Agrupado desde ${draft.photo_count} ${draft.photo_count === 1 ? 'captura' : 'capturas'} (${ex.included_count} ítems)</i>`,
+        plannedItems
       ),
-      mainTxKeyboard(created, updatedAccounts)
+      mainTxKeyboard(created, updatedAccounts, { plannedItems })
     );
     await answerCallbackQuery(token, cb.id, 'Movimiento guardado');
     return;
   }
 
   if (action === 'ok') {
-    const [tx, accounts, categories] = await Promise.all([
+    const [tx, accounts, categories, plannedItems] = await Promise.all([
       getTransactionById(env.DB, txId),
       listAccountsWithBalances(env.DB),
       listCategories(env.DB),
+      listPlannedItems(env.DB),
     ]);
     if (tx) {
       await editMessageText(
         token,
         msg.chat.id,
         msg.message_id,
-        formatTransactionMessage(tx, accounts, categories, '✅ <i>Confirmado</i>')
+        formatTransactionMessage(tx, accounts, categories, '✅ <i>Confirmado</i>', plannedItems)
       );
     }
     await answerCallbackQuery(token, cb.id, 'Confirmado');
@@ -1194,10 +1229,21 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
   }
 
   if (action === 'accm') {
-    const accounts = await listAccountsWithBalances(env.DB);
+    const [tx, accounts] = await Promise.all([
+      getTransactionById(env.DB, txId),
+      listAccountsWithBalances(env.DB),
+    ]);
+    if (!tx) {
+      await answerCallbackQuery(token, cb.id, 'Movimiento no encontrado');
+      return;
+    }
+    const disallowsCard =
+      tx.type === 'income' || tx.type === 'transfer' || tx.type === 'investment';
     const rows: InlineButton[][] = [];
     for (let idx = 0; idx < accounts.length; idx++) {
       const a = accounts[idx];
+      if (disallowsCard && a.type === 'credit_card') continue;
+      if (tx.type === 'transfer' && a.id === tx.to_account_id) continue;
       const direct = `acc:${txId}:${a.id}`;
       const fallback = `acci:${txId}:${idx}`;
       const callbackData = byteLen(direct) <= TELEGRAM_CALLBACK_MAX_BYTES ? direct : fallback;
@@ -1351,7 +1397,77 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
     return;
   }
 
-  if ((action === 'cat' || action === 'cati') && param !== undefined && param !== '') {
+  if (action === 'planm') {
+    const [tx, plannedItems] = await Promise.all([
+      getTransactionById(env.DB, txId),
+      listPlannedItems(env.DB),
+    ]);
+    if (!tx) {
+      await answerCallbackQuery(token, cb.id, 'Movimiento no encontrado');
+      return;
+    }
+    const candidates = plannedItems.filter(
+      (p) => p.type === tx.type && (p.status === 'planned' || p.id === tx.planned_item_id)
+    );
+    const rows: InlineButton[][] = [];
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const p = candidates[idx];
+      const prefix = tx.planned_item_id === p.id ? '✅ ' : '📌 ';
+      const direct = `plan:${txId}:${p.id}`;
+      const fallback = `plani:${txId}:${idx}`;
+      const callbackData = byteLen(direct) <= TELEGRAM_CALLBACK_MAX_BYTES ? direct : fallback;
+      if (byteLen(callbackData) <= TELEGRAM_CALLBACK_MAX_BYTES) {
+        rows.push([{ text: `${prefix}${p.name} (${p.target_month})`, callback_data: callbackData }]);
+      }
+    }
+    if (tx.planned_item_id) {
+      rows.push([{ text: '❌ Quitar del plan', callback_data: `plan:${txId}:none` }]);
+    }
+    rows.push([{ text: '⬅️ Volver', callback_data: `back:${txId}` }]);
+    await editMessageText(
+      token,
+      msg.chat.id,
+      msg.message_id,
+      '📌 <b>Asociar movimiento a un plan / presupuesto:</b>',
+      rows
+    );
+    await answerCallbackQuery(token, cb.id);
+    return;
+  }
+
+  if ((action === 'plan' || action === 'plani') && param !== undefined && param !== '') {
+    const [currentTx, plannedItems] = await Promise.all([
+      getTransactionById(env.DB, txId),
+      listPlannedItems(env.DB),
+    ]);
+    if (!currentTx) {
+      await answerCallbackQuery(token, cb.id, 'Movimiento no encontrado');
+      return;
+    }
+    if (param === 'none') {
+      await updateTransaction(env.DB, txId, { planned_item_id: null });
+    } else {
+      const candidates = plannedItems.filter(
+        (p) =>
+          p.type === currentTx.type &&
+          (p.status === 'planned' || p.id === currentTx.planned_item_id)
+      );
+      let targetPlan: PlannedItem | undefined;
+      if (action === 'plani') {
+        const idx = Number(param);
+        if (Number.isInteger(idx) && idx >= 0 && idx < candidates.length) {
+          targetPlan = candidates[idx];
+        }
+      } else {
+        targetPlan = candidates.find((p) => p.id === param);
+      }
+      if (!targetPlan) {
+        await answerCallbackQuery(token, cb.id, 'Plan no encontrado o incompatible');
+        return;
+      }
+      await updateTransaction(env.DB, txId, { planned_item_id: targetPlan.id });
+    }
+  } else if ((action === 'cat' || action === 'cati') && param !== undefined && param !== '') {
     const allCats = await listCategories(env.DB);
     let targetCat: Category | undefined;
     if (action === 'cati') {
@@ -1366,7 +1482,15 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
       await answerCallbackQuery(token, cb.id, 'Categoría no encontrada');
       return;
     }
-    await updateTransaction(env.DB, txId, { category_id: targetCat.id });
+    try {
+      await updateTransaction(env.DB, txId, { category_id: targetCat.id });
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        await answerCallbackQuery(token, cb.id, err.message.slice(0, 180));
+        return;
+      }
+      throw err;
+    }
   } else if ((action === 'acc' || action === 'acci') && param !== undefined && param !== '') {
     const [currentTx, accList] = await Promise.all([
       getTransactionById(env.DB, txId),
@@ -1389,6 +1513,15 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
       await answerCallbackQuery(token, cb.id, 'Cuenta no encontrada');
       return;
     }
+    if (
+      (currentTx.type === 'income' ||
+        currentTx.type === 'transfer' ||
+        currentTx.type === 'investment') &&
+      targetAcc.type === 'credit_card'
+    ) {
+      await answerCallbackQuery(token, cb.id, 'No podés asignar una tarjeta a este movimiento');
+      return;
+    }
     if (currentTx.type === 'transfer') {
       const toAcc = currentTx.to_account_id
         ? accList.find((a) => a.id === currentTx.to_account_id)
@@ -1398,16 +1531,25 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
         return;
       }
     }
-    await updateTransaction(env.DB, txId, {
-      account_id: targetAcc.id,
-      currency: targetAcc.currency,
-    });
+    try {
+      await updateTransaction(env.DB, txId, {
+        account_id: targetAcc.id,
+        currency: targetAcc.currency,
+      });
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        await answerCallbackQuery(token, cb.id, err.message.slice(0, 180));
+        return;
+      }
+      throw err;
+    }
   }
 
-  const [tx, accounts, categories] = await Promise.all([
+  const [tx, accounts, categories, plannedItems] = await Promise.all([
     getTransactionById(env.DB, txId),
     listAccountsWithBalances(env.DB),
     listCategories(env.DB),
+    listPlannedItems(env.DB),
   ]);
   if (!tx) {
     await answerCallbackQuery(token, cb.id, 'Movimiento no encontrado');
@@ -1417,8 +1559,8 @@ async function handleCallbackQuery(env: Env, cb: TelegramCallbackQuery): Promise
     token,
     msg.chat.id,
     msg.message_id,
-    formatTransactionMessage(tx, accounts, categories),
-    mainTxKeyboard(tx, accounts)
+    formatTransactionMessage(tx, accounts, categories, undefined, plannedItems),
+    mainTxKeyboard(tx, accounts, { plannedItems })
   );
   await answerCallbackQuery(token, cb.id, action === 'back' ? undefined : 'Actualizado');
 }
@@ -1535,10 +1677,11 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
     const tz = env.TIMEZONE || 'America/Argentina/Buenos_Aires';
     const today = todayInTimezone(tz);
     const defaultCurrency = normalizeCurrency(env.DEFAULT_CURRENCY, 'ARS') ?? 'ARS';
-    const [accounts, categories, tags] = await Promise.all([
+    const [accounts, categories, tags, plannedItems] = await Promise.all([
       listAccountsWithBalances(env.DB),
       listCategories(env.DB),
       listTags(env.DB),
+      listPlannedItems(env.DB),
     ]);
 
     let media: { base64: string; mimeType: string; kind: 'audio' | 'image' } | undefined;
@@ -1616,6 +1759,7 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
       accounts,
       categories,
       tags,
+      plannedItems,
       today,
     });
 
@@ -1765,11 +1909,12 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
       const nextMonth = addMonths(today.slice(0, 7), 1);
       const fx = await resolveFxSnapshot(env.DB);
       const fxRates = fxSnapshotToRates(fx);
-      const [summary, recent, projection, recurringItems] = await Promise.all([
+      const [summary, recent, projection, recurringItems, plannedLinkedTotals] = await Promise.all([
         getMonthSummary(env.DB, targetMonth, 'cash', today, fxRates),
         listTransactions(env.DB, { month: targetMonth, limit: 30 }),
         getFutureProjection(env.DB, nextMonth, 3, defaultCurrency, fxRates),
         listRecurringItems(env.DB),
+        listPlannedLinkedTotals(env.DB),
       ]);
       const answer = await answerFinancialQuery(env, {
         question: parsed.transcribed_query || text || 'Resumen del mes',
@@ -1778,6 +1923,8 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
         accounts: summary.accounts,
         projection,
         recurringItems,
+        plannedItems,
+        plannedLinkedTotals,
         defaultCurrency,
       });
       await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, escapeHtml(answer));
@@ -1834,6 +1981,7 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
           installments_total: draft.installments_total,
           first_installment_month: draft.first_installment_month,
           statement_month: draft.statement_month,
+          planned_item_id: draft.planned_item_id ?? null,
           tags: draft.tags,
           source,
           raw_input: text || `[${source}]`,
@@ -1844,8 +1992,14 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
           await sendMessage(
             env.TELEGRAM_BOT_TOKEN,
             chatId,
-            formatTransactionMessage(created, accounts, categories, '🔗 <i>Compra compartida vinculada</i>'),
-            mainTxKeyboard(created, accounts)
+            formatTransactionMessage(
+              created,
+              accounts,
+              categories,
+              '🔗 <i>Compra compartida vinculada</i>',
+              plannedItems
+            ),
+            mainTxKeyboard(created, accounts, { plannedItems })
           );
         }
         continue;
@@ -1869,6 +2023,7 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
         statement_month: draft.statement_month,
         budget_month: draft.budget_month,
         third_party_name: draft.third_party_name,
+        planned_item_id: draft.planned_item_id ?? null,
         tags: draft.tags,
       });
 
@@ -1881,8 +2036,8 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
       await sendMessage(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        formatTransactionMessage(created, accounts, categories, statusHint),
-        mainTxKeyboard(created, accounts)
+        formatTransactionMessage(created, accounts, categories, statusHint, plannedItems),
+        mainTxKeyboard(created, accounts, { plannedItems })
       );
     }
   } catch (err) {

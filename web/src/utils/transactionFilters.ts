@@ -5,6 +5,8 @@ export type SortKey = 'date_desc' | 'date_asc' | 'amount_desc' | 'amount_asc';
 export interface TransactionFilterOptions {
   cardAccountIds: Set<string>;
   accountCurrencyMap?: Map<string, string>;
+  planCategoryMap?: Map<string, string>;
+  groupByPlanCategory?: boolean;
   cardPurchasesOnly: boolean;
   savingsOnly?: boolean;
   selectedAccount: string;
@@ -12,6 +14,24 @@ export interface TransactionFilterOptions {
   typeFilter: string;
   selectedTag: string;
   search: string;
+}
+
+/**
+ * Resolves the effective category ID for expense analysis/filtering:
+ * when a transaction belongs to a Plan with an assigned category and plan-grouping is enabled,
+ * the Plan's category takes precedence while preserving the transaction's internal category.
+ */
+export function resolveEffectiveCategoryId(
+  rawCategoryId: string | null | undefined,
+  plannedItemId: string | null | undefined,
+  planCategoryMap?: Map<string, string>,
+  groupByPlanCategory = true
+): string | null {
+  if (groupByPlanCategory !== false && plannedItemId && planCategoryMap) {
+    const planCat = planCategoryMap.get(plannedItemId);
+    if (planCat) return planCat;
+  }
+  return rawCategoryId ?? null;
 }
 
 /**
@@ -61,12 +81,21 @@ export function filterTransactions(
       return false;
     }
     if (opts.selectedCategory) {
+      const effectiveCat =
+        tx.type === 'expense'
+          ? resolveEffectiveCategoryId(
+              tx.category_id,
+              tx.planned_item_id,
+              opts.planCategoryMap,
+              opts.groupByPlanCategory
+            )
+          : tx.category_id;
       if (opts.selectedCategory === 'otros') {
-        const isUncategorizedExpense = tx.type === 'expense' && tx.category_id === null;
-        if (tx.category_id !== 'otros' && !isUncategorizedExpense) {
+        const isUncategorizedExpense = tx.type === 'expense' && effectiveCat === null;
+        if (effectiveCat !== 'otros' && !isUncategorizedExpense) {
           return false;
         }
-      } else if (tx.category_id !== opts.selectedCategory) {
+      } else if (effectiveCat !== opts.selectedCategory) {
         return false;
       }
     }
@@ -153,8 +182,17 @@ export function filterPaidStatementItems(
   if (opts.typeFilter && opts.typeFilter !== 'expense') return [];
 
   return items.filter((item) => {
-    if (opts.selectedCategory && (item.category_id ?? 'otros') !== opts.selectedCategory) {
-      return false;
+    if (opts.selectedCategory) {
+      const effectiveCat =
+        resolveEffectiveCategoryId(
+          item.category_id,
+          item.planned_item_id,
+          opts.planCategoryMap,
+          opts.groupByPlanCategory
+        ) ?? 'otros';
+      if (effectiveCat !== opts.selectedCategory) {
+        return false;
+      }
     }
     if (opts.selectedTag && !item.tags.includes(opts.selectedTag)) {
       return false;

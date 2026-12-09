@@ -8,6 +8,7 @@ import {
 import type {
   AccountWithBalance,
   Category,
+  PlannedItem,
   Tag,
   Transaction,
   TransactionType,
@@ -25,19 +26,39 @@ import { Modal } from './Modal';
 
 export type TransactionModalMode = 'manual' | 'capture';
 
+export interface TransactionModalPrefill {
+  type: 'expense' | 'income';
+  amount: number;
+  currency?: string;
+  account_id?: string | null;
+  category_id?: string | null;
+  description: string;
+  occurred_at?: string;
+  tags?: string[];
+  planned_item_id?: string | null;
+  defaultClosePlan?: boolean;
+  bannerText?: string;
+}
+
 interface Props {
   open: boolean;
   editing: Transaction | null;
+  prefill?: TransactionModalPrefill | null;
   initialMode?: TransactionModalMode;
   accounts: AccountWithBalance[];
   categories: Category[];
   tags: Tag[];
+  plannedItems?: PlannedItem[];
   knownThirdParties?: string[];
   defaultDate: string;
   onClose: () => void;
   onCreateTag: (name: string) => Promise<Tag>;
-  onSubmit: (payload: CreateTransactionPayload & { id?: string }) => Promise<void>;
-  onSubmitShared: (payload: CreateSharedPurchasePayload) => Promise<void>;
+  onSubmit: (
+    payload: CreateTransactionPayload & { id?: string; close_plan?: boolean }
+  ) => Promise<void>;
+  onSubmitShared: (
+    payload: CreateSharedPurchasePayload & { close_plan?: boolean }
+  ) => Promise<void>;
   onDelete?: (id: string) => Promise<void>;
 }
 
@@ -111,10 +132,12 @@ function pickPreferredTransferTarget(
 export function TransactionModal({
   open,
   editing,
+  prefill = null,
   initialMode = 'manual',
   accounts,
   categories,
   tags,
+  plannedItems = [],
   knownThirdParties = [],
   defaultDate,
   onClose,
@@ -147,6 +170,8 @@ export function TransactionModal({
   const [firstInstallmentTouched, setFirstInstallmentTouched] = useState(false);
   const [budgetMonth, setBudgetMonth] = useState('');
   const [thirdPartyName, setThirdPartyName] = useState('');
+  const [plannedItemId, setPlannedItemId] = useState('');
+  const [closePlan, setClosePlan] = useState(false);
   const [isShared, setIsShared] = useState(false);
   const [sharedAmount, setSharedAmount] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -176,6 +201,7 @@ export function TransactionModal({
   const installmentsFieldId = useId();
   const firstInstMonthFieldId = useId();
   const budgetMonthFieldId = useId();
+  const plannedItemFieldId = useId();
   const sharedThirdPartyFieldId = useId();
   const sharedAmountFieldId = useId();
   const newTagFieldId = useId();
@@ -201,6 +227,8 @@ export function TransactionModal({
     firstInstallmentMonth: string;
     budgetMonth: string;
     thirdPartyName: string;
+    plannedItemId: string;
+    closePlan: boolean;
     isShared: boolean;
     sharedAmount: string;
   }) => JSON.stringify(fields);
@@ -250,6 +278,7 @@ export function TransactionModal({
       const nextFirstMonth = editing.first_installment_month ?? '';
       const nextBudgetMonth = editing.budget_month ?? '';
       const nextThirdParty = editing.third_party_name ?? '';
+      const nextPlannedItemId = editing.planned_item_id ?? '';
       setType(editing.type);
       setAmount(String(editing.amount));
       setCurrency(editCurrency);
@@ -265,6 +294,8 @@ export function TransactionModal({
       setFirstInstallmentTouched(true);
       setBudgetMonth(nextBudgetMonth);
       setThirdPartyName(nextThirdParty);
+      setPlannedItemId(nextPlannedItemId);
+      setClosePlan(false);
       setIsShared(false);
       setSharedAmount('');
       setShowAdvanced(
@@ -284,6 +315,79 @@ export function TransactionModal({
         firstInstallmentMonth: nextFirstMonth,
         budgetMonth: nextBudgetMonth,
         thirdPartyName: nextThirdParty,
+        plannedItemId: nextPlannedItemId,
+        closePlan: false,
+        isShared: false,
+        sharedAmount: '',
+      });
+    } else if (prefill) {
+      const prefillType = prefill.type;
+      const candidateAccs =
+        prefillType === 'income' ? accounts.filter((a) => a.type !== 'credit_card') : accounts;
+      const chosenAcc =
+        (prefill.account_id ? candidateAccs.find((a) => a.id === prefill.account_id) : undefined) ??
+        (prefill.currency
+          ? candidateAccs.find((a) => a.currency === prefill.currency && a.is_default === 1) ??
+            candidateAccs.find((a) => a.currency === prefill.currency)
+          : undefined) ??
+        candidateAccs.find((a) => a.is_default === 1 && a.type !== 'credit_card') ??
+        candidateAccs[0] ??
+        defAcc;
+      const nextAccId = chosenAcc?.id ?? defAccId;
+      const nextCurrency = chosenAcc?.currency ?? prefill.currency ?? defCurrency;
+      const nextToId = pickPreferredTransferTarget(accounts, nextAccId, nextCurrency)?.id ?? '';
+      const validCats = categories.filter((c) =>
+        prefillType === 'income'
+          ? c.type === 'income' || c.type === 'both'
+          : c.type === 'expense' || c.type === 'both'
+      );
+      const nextCatId =
+        (prefill.category_id && validCats.some((c) => c.id === prefill.category_id)
+          ? prefill.category_id
+          : validCats[0]?.id) ?? '';
+      const nextDate = prefill.occurred_at || defaultDate;
+      const nextTags = prefill.tags ?? [];
+      const currencyMismatch = Boolean(prefill.currency && nextCurrency !== prefill.currency);
+      const nextAmountStr = !currencyMismatch && prefill.amount > 0 ? String(prefill.amount) : '';
+      const nextFirstMonth = defaultCardStatementMonth(nextDate, chosenAcc?.closing_day);
+      const nextPlannedItemId = prefill.planned_item_id ?? '';
+      const nextClosePlan = Boolean(nextPlannedItemId && prefill.defaultClosePlan);
+      setType(prefillType);
+      setAmount(nextAmountStr);
+      setCurrency(nextCurrency);
+      setAccountId(nextAccId);
+      setToAccountId(nextToId);
+      setToAmount('');
+      setCategoryId(nextCatId);
+      setDescription(prefill.description);
+      setOccurredAt(nextDate);
+      setSelectedTags(nextTags);
+      setInstallments('');
+      setFirstInstallmentMonth(nextFirstMonth);
+      setFirstInstallmentTouched(false);
+      setBudgetMonth('');
+      setThirdPartyName('');
+      setPlannedItemId(nextPlannedItemId);
+      setClosePlan(nextClosePlan);
+      setIsShared(false);
+      setSharedAmount('');
+      setShowAdvanced(nextTags.length > 0);
+      initialDraftRef.current = serializeDraft({
+        type: prefillType,
+        amount: nextAmountStr,
+        accountId: nextAccId,
+        toAccountId: nextToId,
+        toAmount: '',
+        categoryId: nextCatId,
+        description: prefill.description,
+        occurredAt: nextDate,
+        selectedTags: nextTags,
+        installments: '',
+        firstInstallmentMonth: nextFirstMonth,
+        budgetMonth: '',
+        thirdPartyName: '',
+        plannedItemId: nextPlannedItemId,
+        closePlan: nextClosePlan,
         isShared: false,
         sharedAmount: '',
       });
@@ -305,6 +409,8 @@ export function TransactionModal({
       setFirstInstallmentTouched(false);
       setBudgetMonth('');
       setThirdPartyName('');
+      setPlannedItemId('');
+      setClosePlan(false);
       setIsShared(false);
       setSharedAmount('');
       setShowAdvanced(false);
@@ -322,11 +428,13 @@ export function TransactionModal({
         firstInstallmentMonth: nextFirstMonth,
         budgetMonth: '',
         thirdPartyName: '',
+        plannedItemId: '',
+        closePlan: false,
         isShared: false,
         sharedAmount: '',
       });
     }
-    setMode(editing ? 'manual' : initialMode);
+    setMode(editing || prefill ? 'manual' : initialMode);
     setCaptureError('');
     setCaptureBusy(false);
     setHasCaptureExtraction(false);
@@ -334,7 +442,7 @@ export function TransactionModal({
       prev.forEach((c) => URL.revokeObjectURL(c.previewUrl));
       return [];
     });
-  }, [open, editing, initialMode, accounts, categories, defaultDate]);
+  }, [open, editing, prefill, initialMode, accounts, categories, defaultDate]);
 
   useEffect(() => {
     return () => {
@@ -438,6 +546,8 @@ export function TransactionModal({
     firstInstallmentMonth,
     budgetMonth,
     thirdPartyName,
+    plannedItemId,
+    closePlan,
     isShared,
     sharedAmount,
   });
@@ -491,6 +601,21 @@ export function TransactionModal({
   const filteredCategories = categories.filter((c) =>
     type === 'income' ? c.type === 'income' || c.type === 'both' : c.type === 'expense' || c.type === 'both'
   );
+  const compatiblePlannedItems = showCategory
+    ? plannedItems.filter(
+        (p) =>
+          p.type === type &&
+          (p.status === 'planned' ||
+            p.id === editing?.planned_item_id ||
+            p.id === prefill?.planned_item_id)
+      )
+    : [];
+  const selectedPlannedItem = plannedItemId
+    ? compatiblePlannedItems.find((p) => p.id === plannedItemId)
+    : undefined;
+  const canCloseSelectedPlan = Boolean(
+    !editing && selectedPlannedItem && selectedPlannedItem.status === 'planned'
+  );
 
   const activeAdvancedCount =
     (showCategory && budgetMonth ? 1 : 0) +
@@ -533,13 +658,23 @@ export function TransactionModal({
       }
     }
     if (nextType !== 'expense') setIsShared(false);
+    if (nextType !== 'expense' && nextType !== 'income') {
+      setPlannedItemId('');
+      setClosePlan(false);
+    } else if (plannedItemId) {
+      const currentPlan = plannedItems.find((p) => p.id === plannedItemId);
+      if (!currentPlan || currentPlan.type !== nextType) {
+        setPlannedItemId('');
+        setClosePlan(false);
+      }
+    }
   };
 
   const handleTypeRadioKeyDown = (e: React.KeyboardEvent, currentId: TransactionType) => {
     if (!['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'].includes(e.key)) return;
     e.preventDefault();
     const enabled = ALL_MODAL_TYPES.filter(
-      (t) => !(isCreditCard && (t.id === 'transfer' || t.id === 'investment'))
+      (t) => !(isCreditCard && (t.id === 'income' || t.id === 'transfer' || t.id === 'investment'))
     );
     const currentIdx = enabled.findIndex((t) => t.id === currentId);
     if (currentIdx === -1) return;
@@ -591,8 +726,8 @@ export function TransactionModal({
       focusFirstInvalid();
       return;
     }
-    if (isCreditCard && (type === 'transfer' || type === 'investment')) {
-      setError('No podés registrar transferencias ni inversiones desde una tarjeta de crédito.');
+    if (isCreditCard && (type === 'income' || type === 'transfer' || type === 'investment')) {
+      setError('No podés registrar ingresos, transferencias ni inversiones desde una tarjeta de crédito.');
       return;
     }
     if (type === 'transfer') {
@@ -656,6 +791,8 @@ export function TransactionModal({
                 defaultCardStatementMonth(occurredAt, selectedAccount?.closing_day)
               : null,
           tags: selectedTags,
+          planned_item_id: plannedItemId || null,
+          close_plan: canCloseSelectedPlan && closePlan,
         });
         onClose();
       } catch (err) {
@@ -690,6 +827,8 @@ export function TransactionModal({
         budget_month:
           (type === 'income' || type === 'expense') && budgetMonth ? budgetMonth : null,
         third_party_name: showThirdPartyField ? thirdPartyName.trim() || null : null,
+        planned_item_id: showCategory ? plannedItemId || null : null,
+        close_plan: canCloseSelectedPlan && closePlan,
       });
       onClose();
     } catch (err) {
@@ -798,6 +937,18 @@ export function TransactionModal({
           />
         ) : (
         <form ref={formRef} onSubmit={handleSubmit} noValidate className="space-y-3.5">
+        {!editing &&
+          (prefill?.bannerText ||
+            (prefill?.currency && effectiveCurrency !== prefill.currency)) && (
+            <div className="space-y-1 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-xs text-[#34d399]">
+              {prefill?.bannerText && <p>{prefill.bannerText}</p>}
+              {prefill?.currency && effectiveCurrency !== prefill.currency && (
+                <p className="text-[#fbbf24]">
+                  El plan está en {prefill.currency}; ingresá el monto real en {effectiveCurrency}.
+                </p>
+              )}
+            </div>
+          )}
         {editing?.type === 'adjustment' ? (
           <div className="rounded-xl border border-white/10 bg-[#0b0d10] px-3 py-2 text-xs text-[#d3dae6]">
             Tipo: <strong>Ajuste de conciliación</strong>
@@ -807,7 +958,8 @@ export function TransactionModal({
             <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#0b0d10] p-1">
               {PRIMARY_MODAL_TYPES.map((t) => {
                 const disabledForCard =
-                  isCreditCard && (t.id === 'transfer' || t.id === 'investment');
+                  isCreditCard &&
+                  (t.id === 'income' || t.id === 'transfer' || t.id === 'investment');
                 const selected = type === t.id;
                 return (
                   <button
@@ -836,7 +988,8 @@ export function TransactionModal({
             <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/8 bg-[#0e1116] p-1">
               {SECONDARY_MODAL_TYPES.map((t) => {
                 const disabledForCard =
-                  isCreditCard && (t.id === 'transfer' || t.id === 'investment');
+                  isCreditCard &&
+                  (t.id === 'income' || t.id === 'transfer' || t.id === 'investment');
                 const selected = type === t.id;
                 return (
                   <button
@@ -864,7 +1017,7 @@ export function TransactionModal({
             </div>
             {isCreditCard && (
               <p className="text-xs text-[var(--text-muted)]">
-                Con tarjeta de crédito no aplican transferencias ni inversiones.
+                Con tarjeta de crédito no aplican ingresos, transferencias ni inversiones.
               </p>
             )}
           </div>
@@ -951,7 +1104,10 @@ export function TransactionModal({
                 <option
                   key={a.id}
                   value={a.id}
-                  disabled={(type === 'transfer' || type === 'investment') && a.type === 'credit_card'}
+                  disabled={
+                    (type === 'income' || type === 'transfer' || type === 'investment') &&
+                    a.type === 'credit_card'
+                  }
                 >
                   {a.name}
                 </option>
@@ -1064,21 +1220,76 @@ export function TransactionModal({
         )}
 
         {(type === 'transfer' || showCategory) && (
-          <div>
-            <label
-              htmlFor={dateFieldId}
-              className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+          <div className="space-y-2">
+            <div
+              className={
+                showCategory && compatiblePlannedItems.length > 0
+                  ? 'grid grid-cols-1 gap-2.5 sm:grid-cols-2'
+                  : undefined
+              }
             >
-              Fecha
-            </label>
-            <input
-              id={dateFieldId}
-              type="date"
-              required
-              value={occurredAt}
-              onChange={(e) => handleOccurredAtChange(e.target.value)}
-              className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--filter-accent)]"
-            />
+              <div>
+                <label
+                  htmlFor={dateFieldId}
+                  className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  Fecha
+                </label>
+                <input
+                  id={dateFieldId}
+                  type="date"
+                  required
+                  value={occurredAt}
+                  onChange={(e) => handleOccurredAtChange(e.target.value)}
+                  className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--filter-accent)]"
+                />
+              </div>
+
+              {showCategory && compatiblePlannedItems.length > 0 && (
+                <div>
+                  <label
+                    htmlFor={plannedItemFieldId}
+                    className="mb-1 block text-xs font-medium text-[var(--text-secondary)]"
+                  >
+                    Plan / Presupuesto (opcional)
+                  </label>
+                  <select
+                    id={plannedItemFieldId}
+                    value={plannedItemId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setPlannedItemId(nextId);
+                      if (!nextId) {
+                        setClosePlan(false);
+                      }
+                    }}
+                    className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--filter-accent)]"
+                  >
+                    <option value="">Ninguno</option>
+                    {compatiblePlannedItems.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {p.status === 'completed' ? ' (cerrado)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {canCloseSelectedPlan && selectedPlannedItem && (
+              <label className="flex min-h-[36px] cursor-pointer items-center gap-2 rounded-xl border border-white/10 bg-[#0e1116] px-3 py-1.5 text-xs text-[#d3dae6]">
+                <input
+                  type="checkbox"
+                  checked={closePlan}
+                  onChange={(e) => setClosePlan(e.target.checked)}
+                  className="rounded border-white/20 bg-[#111419] accent-[var(--filter-accent)]"
+                />
+                <span>
+                  Cerrar <strong className="font-medium text-[#f3f5f8]">“{selectedPlannedItem.name}”</strong> en el plan al guardar
+                </span>
+              </label>
+            )}
           </div>
         )}
 

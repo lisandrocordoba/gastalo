@@ -22,7 +22,14 @@ import {
   type OverdueCardAlert,
   type PaidStatementItem,
   type PayStatementInput,
+  type PlannedItem,
+  type PlannedItemInput,
+  type PlannedItemPatch,
+  type PlannedItemStatus,
+  type PlannedItemType,
+  type PlannedLinkedTotals,
   type ProjectedInstallment,
+  type RealizePlannedItemInput,
   type RecurringItem,
   type RecurringItemInput,
   type SharedPurchaseInput,
@@ -320,6 +327,7 @@ function extractCardStatementItems(
           description: tx.description,
           type: tx.type,
           category_id: tx.category_id,
+          ...(tx.planned_item_id ? { planned_item_id: tx.planned_item_id } : {}),
           tags: tx.tags,
           installment_number: idx + 1,
           installments_total: tx.installments_total,
@@ -340,6 +348,7 @@ function extractCardStatementItems(
           description: tx.description,
           type: tx.type,
           category_id: tx.category_id,
+          ...(tx.planned_item_id ? { planned_item_id: tx.planned_item_id } : {}),
           tags: tx.tags,
           installment_number: 1,
           installments_total: 1,
@@ -755,6 +764,7 @@ export function computePeriodMetrics(
     basis: AccountingBasis;
     statementMonth?: string;
     recurringItems?: RecurringItem[];
+    plannedItems?: Pick<PlannedItem, 'id' | 'category_id'>[];
     today?: string;
     precomputedAccounts?: AccountWithBalance[];
     precomputedThirdParty?: { total_pending: number; by_person: ThirdPartyBalance[] };
@@ -764,6 +774,12 @@ export function computePeriodMetrics(
   const { from, to, basis } = options;
   const statementMonth = options.statementMonth ?? to.slice(0, 7);
   const recurringItems = options.recurringItems ?? [];
+  const plannedCategoryMap = new Map<string, string>();
+  for (const p of options.plannedItems ?? []) {
+    if (p.category_id && p.category_id.trim()) {
+      plannedCategoryMap.set(p.id, p.category_id.trim());
+    }
+  }
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const cardAccounts = accounts.filter((a) => a.type === 'credit_card');
   const cardAccountMap = new Map(cardAccounts.map((a) => [a.id, a]));
@@ -807,7 +823,24 @@ export function computePeriodMetrics(
   let usdBoughtQty = 0;
   let usdSoldQty = 0;
   const catTotals = new Map<string, number>();
+  const rawCatTotals = new Map<string, number>();
+  let hasPlanCategoryRollup = false;
   const tagTotals = new Map<string, number>();
+
+  const addCatTotal = (
+    rawCategoryId: string | null | undefined,
+    plannedItemId: string | null | undefined,
+    amountArs: number
+  ): void => {
+    const rawCat = rawCategoryId ?? 'otros';
+    const planCat = plannedItemId ? plannedCategoryMap.get(plannedItemId) : undefined;
+    const effectiveCat = planCat ?? rawCat;
+    catTotals.set(effectiveCat, (catTotals.get(effectiveCat) ?? 0) + amountArs);
+    rawCatTotals.set(rawCat, (rawCatTotals.get(rawCat) ?? 0) + amountArs);
+    if (effectiveCat !== rawCat) {
+      hasPlanCategoryRollup = true;
+    }
+  };
 
   const foreignDirectExpenses: Array<{
     tx: Transaction;
@@ -877,8 +910,7 @@ export function computePeriodMetrics(
         foreignDirectExpenses.push({ tx, currency: 'BRL', amount: tx.amount });
       } else if (tx.currency === 'ARS') {
         expense += tx.amount;
-        const catId = tx.category_id ?? 'otros';
-        catTotals.set(catId, (catTotals.get(catId) ?? 0) + tx.amount);
+        addCatTotal(tx.category_id, tx.planned_item_id, tx.amount);
         for (const tagId of tx.tags) {
           tagTotals.set(tagId, (tagTotals.get(tagId) ?? 0) + tx.amount);
         }
@@ -920,8 +952,7 @@ export function computePeriodMetrics(
               const portion = round2(item.installment_amount * scale * cashFactor);
               if (portion <= 0) continue;
               expense += portion;
-              const catId = item.category_id ?? 'otros';
-              catTotals.set(catId, (catTotals.get(catId) ?? 0) + portion);
+              addCatTotal(item.category_id, item.planned_item_id, portion);
               for (const tagId of item.tags) {
                 tagTotals.set(tagId, (tagTotals.get(tagId) ?? 0) + portion);
               }
@@ -935,6 +966,7 @@ export function computePeriodMetrics(
                 occurred_at: item.occurred_at,
                 description: item.description,
                 category_id: item.category_id,
+                ...(item.planned_item_id ? { planned_item_id: item.planned_item_id } : {}),
                 tags: [...item.tags],
                 installment_number: item.installment_number,
                 installments_total: item.installments_total,
@@ -947,7 +979,7 @@ export function computePeriodMetrics(
 
           if (cashExtra >= 0.01) {
             expense += cashExtra;
-            catTotals.set('otros', (catTotals.get('otros') ?? 0) + cashExtra);
+            addCatTotal('otros', null, cashExtra);
           }
         }
       },
@@ -972,7 +1004,7 @@ export function computePeriodMetrics(
           });
         } else if (tx.currency === 'ARS') {
           expense += tx.amount;
-          catTotals.set('otros', (catTotals.get('otros') ?? 0) + tx.amount);
+          addCatTotal('otros', null, tx.amount);
         }
       },
     });
@@ -993,8 +1025,7 @@ export function computePeriodMetrics(
     const converted = item.amount * rate;
     expense += converted;
     expenseFxArs += converted;
-    const catId = item.tx.category_id ?? 'otros';
-    catTotals.set(catId, (catTotals.get(catId) ?? 0) + converted);
+    addCatTotal(item.tx.category_id, item.tx.planned_item_id, converted);
     for (const tagId of item.tx.tags) {
       tagTotals.set(tagId, (tagTotals.get(tagId) ?? 0) + converted);
     }
@@ -1011,8 +1042,7 @@ export function computePeriodMetrics(
           if (portion <= 0) continue;
           expense += portion;
           expenseFxArs += portion;
-          const catId = item.category_id ?? 'otros';
-          catTotals.set(catId, (catTotals.get(catId) ?? 0) + portion);
+          addCatTotal(item.category_id, item.planned_item_id, portion);
           for (const tagId of item.tags) {
             tagTotals.set(tagId, (tagTotals.get(tagId) ?? 0) + portion);
           }
@@ -1026,6 +1056,7 @@ export function computePeriodMetrics(
             occurred_at: item.occurred_at,
             description: item.description,
             category_id: item.category_id,
+            ...(item.planned_item_id ? { planned_item_id: item.planned_item_id } : {}),
             tags: [...item.tags],
             installment_number: item.installment_number,
             installments_total: item.installments_total,
@@ -1041,13 +1072,13 @@ export function computePeriodMetrics(
         const extraArs = round2(rec.cashExtra * rate);
         expense += extraArs;
         expenseFxArs += extraArs;
-        catTotals.set('otros', (catTotals.get('otros') ?? 0) + extraArs);
+        addCatTotal('otros', null, extraArs);
       }
     } else {
       const converted = round2(rec.amount * rate);
       expense += converted;
       expenseFxArs += converted;
-      catTotals.set('otros', (catTotals.get('otros') ?? 0) + converted);
+      addCatTotal('otros', null, converted);
     }
   }
 
@@ -1070,19 +1101,22 @@ export function computePeriodMetrics(
     incomeRounded > 0 ? Math.round((net / incomeRounded) * 1000) / 10 : null;
 
   const catMap = new Map(categories.map((c) => [c.id, c]));
-  const byCategory: CategoryBreakdown[] = Array.from(catTotals.entries())
-    .map(([categoryId, total]) => {
-      const cat = catMap.get(categoryId);
-      return {
-        category_id: categoryId,
-        name: cat?.name ?? 'Otros / Trámites',
-        icon: cat?.icon ?? '📦',
-        color: cat?.color ?? '#9E9E9E',
-        total: round2(total),
-        percentage: expense > 0 ? Math.round((total / expense) * 1000) / 10 : 0,
-      };
-    })
-    .sort((a, b) => b.total - a.total);
+  const buildCategoryBreakdown = (totals: Map<string, number>): CategoryBreakdown[] =>
+    Array.from(totals.entries())
+      .map(([categoryId, total]) => {
+        const cat = catMap.get(categoryId);
+        return {
+          category_id: categoryId,
+          name: cat?.name ?? 'Otros / Trámites',
+          icon: cat?.icon ?? '📦',
+          color: cat?.color ?? '#9E9E9E',
+          total: round2(total),
+          percentage: expense > 0 ? Math.round((total / expense) * 1000) / 10 : 0,
+        };
+      })
+      .sort((a, b) => b.total - a.total);
+  const byCategory = buildCategoryBreakdown(catTotals);
+  const byCategoryRaw = hasPlanCategoryRollup ? buildCategoryBreakdown(rawCatTotals) : undefined;
 
   const tagMap = new Map(tags.map((t) => [t.id, t]));
   const byTag: TagBreakdown[] = Array.from(tagTotals.entries())
@@ -1134,6 +1168,7 @@ export function computePeriodMetrics(
     usd_expense: round2(usdExpense),
     brl_expense: round2(brlExpense),
     by_category: byCategory,
+    ...(byCategoryRaw ? { by_category_raw: byCategoryRaw } : {}),
     by_tag: byTag,
     third_party_pending: thirdParty.total_pending,
     third_party_by_person: thirdParty.by_person,
@@ -1746,11 +1781,29 @@ export async function loadAllDataSnapshot(db: D1Database): Promise<{
   };
 }
 
+const SQL_PLANNED_LINKED_TOTALS = `
+  SELECT t.planned_item_id AS planned_item_id, t.currency, SUM(t.amount) AS total, COUNT(*) AS cnt
+  FROM transactions t
+  JOIN planned_items p ON p.id = t.planned_item_id
+  WHERE t.planned_item_id IS NOT NULL
+    AND t.type = p.type
+  GROUP BY t.planned_item_id, t.currency
+`;
+
+const SQL_CURRENT_MONTH_LIQUID_TXS = `
+  SELECT account_id, type, amount, currency, description, category_id, occurred_at
+  FROM transactions
+  WHERE type IN ('expense', 'income')
+    AND account_id NOT IN (SELECT id FROM accounts WHERE type = 'credit_card')
+    AND (substr(occurred_at, 1, 7) = ? OR budget_month = ?)
+`;
+
 export async function loadBootstrapSnapshot(
   db: D1Database,
   options: {
     from: string;
     to: string;
+    today?: string;
     includeMonthlyHistory?: boolean;
   }
 ): Promise<{
@@ -1759,12 +1812,29 @@ export async function loadBootstrapSnapshot(
   categories: Category[];
   tags: Tag[];
   recurringItems: RecurringItem[];
+  plannedItems: PlannedItem[];
+  plannedLinkedRows: Array<{
+    planned_item_id: string;
+    currency: string;
+    total: number;
+    cnt: number;
+  }>;
+  currentMonthLiquidTxs: Array<{
+    account_id: string;
+    type: 'expense' | 'income';
+    amount: number;
+    currency: string;
+    description: string;
+    category_id: string | null;
+    occurred_at: string;
+  }>;
   transactions: Transaction[];
   thirdParty: { total_pending: number; by_person: ThirdPartyBalance[] };
   monthlyHistoryRows: MonthlyHistoryAggregateRow[];
 }> {
   const fromYm = options.from.slice(0, 7);
   const toYm = options.to.slice(0, 7);
+  const currentYm = (options.today ?? todayInTimezone()).slice(0, 7);
   const includeMonthly = options.includeMonthlyHistory !== false;
 
   const stmts: D1PreparedStatement[] = [
@@ -1787,6 +1857,11 @@ export async function loadBootstrapSnapshot(
         `SELECT tt.transaction_id, tt.tag_id FROM transaction_tags tt WHERE tt.transaction_id IN (SELECT id FROM transactions WHERE ${SQL_BOOTSTRAP_TX_PREDICATE}) ORDER BY tt.tag_id ASC`
       )
       .bind(options.from, options.to, fromYm, toYm),
+    db.prepare(
+      "SELECT * FROM planned_items ORDER BY status ASC, target_month ASC, COALESCE(target_date, target_month || '-99') ASC, created_at ASC"
+    ),
+    db.prepare(SQL_PLANNED_LINKED_TOTALS),
+    db.prepare(SQL_CURRENT_MONTH_LIQUID_TXS).bind(currentYm, currentYm),
   ];
 
   if (includeMonthly) {
@@ -1816,8 +1891,24 @@ export async function loadBootstrapSnapshot(
     (results[7].results ?? []) as RawTransactionRow[],
     (results[8].results ?? []) as Array<{ transaction_id: string; tag_id: string }>
   );
+  const plannedItems = (results[9].results ?? []) as PlannedItem[];
+  const plannedLinkedRows = (results[10].results ?? []) as Array<{
+    planned_item_id: string;
+    currency: string;
+    total: number;
+    cnt: number;
+  }>;
+  const currentMonthLiquidTxs = (results[11].results ?? []) as Array<{
+    account_id: string;
+    type: 'expense' | 'income';
+    amount: number;
+    currency: string;
+    description: string;
+    category_id: string | null;
+    occurred_at: string;
+  }>;
   const monthlyHistoryRows = includeMonthly
-    ? ((results[9].results ?? []) as MonthlyHistoryAggregateRow[])
+    ? ((results[12].results ?? []) as MonthlyHistoryAggregateRow[])
     : [];
 
   return {
@@ -1826,6 +1917,9 @@ export async function loadBootstrapSnapshot(
     categories: (results[1].results ?? []) as Category[],
     tags: (results[2].results ?? []) as Tag[],
     recurringItems: (results[3].results ?? []) as RecurringItem[],
+    plannedItems,
+    plannedLinkedRows,
+    currentMonthLiquidTxs,
     transactions,
     thirdParty,
     monthlyHistoryRows,
@@ -2012,13 +2106,43 @@ export async function updateAccount(
   }
 
   if (nextCurrency !== existing.currency) {
-    const refTx = await db
-      .prepare('SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ? OR to_account_id = ?')
-      .bind(id, id)
-      .first<{ cnt: number }>();
-    if ((refTx?.cnt ?? 0) > 0) {
+    const [refTx, refRec] = await Promise.all([
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ? OR to_account_id = ?')
+        .bind(id, id)
+        .first<{ cnt: number }>(),
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM recurring_items WHERE account_id = ?')
+        .bind(id)
+        .first<{ cnt: number }>(),
+    ]);
+    if ((refTx?.cnt ?? 0) > 0 || (refRec?.cnt ?? 0) > 0) {
       throw new ConflictError(
-        'No se puede cambiar la moneda de una cuenta que ya tiene movimientos registrados.'
+        'No se puede cambiar la moneda de una cuenta que ya tiene movimientos o gastos fijos vinculados.'
+      );
+    }
+  }
+
+  if (nextType === 'credit_card' && existing.type !== 'credit_card') {
+    const [incompatTx, incompatRec, incompatPlan] = await Promise.all([
+      db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM transactions WHERE account_id = ? AND type IN ('income', 'transfer', 'investment')"
+        )
+        .bind(id)
+        .first<{ cnt: number }>(),
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM recurring_items WHERE account_id = ? AND type = 'income'")
+        .bind(id)
+        .first<{ cnt: number }>(),
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM planned_items WHERE account_id = ? AND type = 'income'")
+        .bind(id)
+        .first<{ cnt: number }>(),
+    ]);
+    if ((incompatTx?.cnt ?? 0) > 0 || (incompatRec?.cnt ?? 0) > 0 || (incompatPlan?.cnt ?? 0) > 0) {
+      throw new ConflictError(
+        'No se puede cambiar la cuenta a tarjeta de crédito porque tiene ingresos, transferencias o inversiones vinculados.'
       );
     }
   }
@@ -2472,16 +2596,22 @@ export async function deleteCategory(db: D1Database, id: string): Promise<boolea
   const existing = await db.prepare('SELECT * FROM categories WHERE id = ?').bind(id).first<Category>();
   if (!existing) return false;
 
-  const [txRefs, recRefs] = await Promise.all([
+  const [txRefs, recRefs, planRefs] = await Promise.all([
     db.prepare('SELECT COUNT(*) AS cnt FROM transactions WHERE category_id = ?').bind(id).first<{ cnt: number }>(),
     db.prepare('SELECT COUNT(*) AS cnt FROM recurring_items WHERE category_id = ?').bind(id).first<{ cnt: number }>(),
+    db.prepare('SELECT COUNT(*) AS cnt FROM planned_items WHERE category_id = ?').bind(id).first<{ cnt: number }>(),
   ]);
 
   const txCount = txRefs?.cnt ?? 0;
   const recCount = recRefs?.cnt ?? 0;
-  if (txCount > 0 || recCount > 0) {
+  const planCount = planRefs?.cnt ?? 0;
+  if (txCount > 0 || recCount > 0 || planCount > 0) {
+    const parts: string[] = [];
+    if (txCount > 0) parts.push(`${txCount} movimientos`);
+    if (recCount > 0) parts.push(`${recCount} gastos fijos`);
+    if (planCount > 0) parts.push(`${planCount} planes`);
     throw new ConflictError(
-      `No se puede eliminar "${existing.name}" porque tiene ${txCount} movimientos y ${recCount} gastos fijos vinculados.`
+      `No se puede eliminar "${existing.name}" porque tiene ${parts.join(', ')} vinculados.`
     );
   }
 
@@ -2526,6 +2656,60 @@ export async function deleteTag(db: D1Database, id: string): Promise<boolean> {
   return (res.meta.changes ?? 0) > 0;
 }
 
+function assertAccountAllowsTransactionType(account: Account, txType: TransactionType): void {
+  if (account.type !== 'credit_card') return;
+  if (txType === 'income') {
+    throw new ValidationError('Un ingreso no puede registrarse en una tarjeta de crédito');
+  }
+  if (txType === 'transfer') {
+    throw new ValidationError('Una transferencia no puede salir desde una tarjeta de crédito');
+  }
+  if (txType === 'investment') {
+    throw new ValidationError('Una inversión no puede registrarse en una tarjeta de crédito');
+  }
+}
+
+async function validateCategoryForFlow(
+  db: D1Database,
+  flowType: 'expense' | 'income',
+  rawCategoryId: string | null | undefined
+): Promise<string | null> {
+  if (rawCategoryId === undefined || rawCategoryId === null) return null;
+  const trimmed = String(rawCategoryId).trim();
+  if (!trimmed) return null;
+
+  const cat = await db
+    .prepare('SELECT id, type FROM categories WHERE id = ?')
+    .bind(trimmed)
+    .first<{ id: string; type: CategoryType }>();
+  if (!cat) {
+    throw new ValidationError('La categoría seleccionada no existe');
+  }
+  if (flowType === 'income' && cat.type === 'expense') {
+    throw new ValidationError('La categoría seleccionada es solo para gastos');
+  }
+  if (flowType === 'expense' && cat.type === 'income') {
+    throw new ValidationError('La categoría seleccionada es solo para ingresos');
+  }
+  return cat.id;
+}
+
+async function keepOrClearCategoryForFlow(
+  db: D1Database,
+  flowType: 'expense' | 'income',
+  existingCategoryId: string | null
+): Promise<string | null> {
+  if (!existingCategoryId) return null;
+  const cat = await db
+    .prepare('SELECT id, type FROM categories WHERE id = ?')
+    .bind(existingCategoryId)
+    .first<{ id: string; type: CategoryType }>();
+  if (!cat) return null;
+  if (flowType === 'income' && cat.type === 'expense') return null;
+  if (flowType === 'expense' && cat.type === 'income') return null;
+  return cat.id;
+}
+
 async function resolveTransferDestination(
   db: D1Database,
   params: {
@@ -2536,7 +2720,7 @@ async function resolveTransferDestination(
     toAmountInput: number | null | undefined;
     enforceSameCurrencyToAmount: boolean;
   }
-): Promise<{ toAccountId: string; toAmount: number | null }> {
+): Promise<{ toAccountId: string; toAmount: number | null; toAccountType: AccountType }> {
   if (!params.toAccountId || params.toAccountId === params.fromAccountId) {
     throw new ValidationError('Cuenta destino inválida para transferencia');
   }
@@ -2564,7 +2748,7 @@ async function resolveTransferDestination(
         );
       }
     }
-    return { toAccountId: toAcc.id, toAmount: null };
+    return { toAccountId: toAcc.id, toAmount: null, toAccountType: toAcc.type };
   }
 
   const parsedToAmount =
@@ -2576,7 +2760,7 @@ async function resolveTransferDestination(
       'En transferencias entre distintas monedas debés indicar el monto recibido (to_amount).'
     );
   }
-  return { toAccountId: toAcc.id, toAmount: round2(parsedToAmount) };
+  return { toAccountId: toAcc.id, toAmount: round2(parsedToAmount), toAccountType: toAcc.type };
 }
 
 export async function createTransaction(db: D1Database, input: TransactionInput): Promise<Transaction> {
@@ -2606,6 +2790,7 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
   if (!account) {
     throw new ValidationError('La cuenta seleccionada no existe');
   }
+  assertAccountAllowsTransactionType(account, input.type);
 
   if (input.currency !== undefined && input.currency !== null && input.currency.trim() !== '') {
     const normalized = normalizeCurrency(input.currency);
@@ -2622,6 +2807,7 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
 
   let toAccountId: string | null = null;
   let toAmount: number | null = null;
+  let toAccountType: AccountType | null = null;
   if (input.type === 'transfer') {
     const resolved = await resolveTransferDestination(db, {
       fromAccountId: input.account_id,
@@ -2633,6 +2819,7 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
     });
     toAccountId = resolved.toAccountId;
     toAmount = resolved.toAmount;
+    toAccountType = resolved.toAccountType;
   }
 
   let budgetMonth: string | null = null;
@@ -2654,32 +2841,50 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
     if (!isValidYearMonth(trimmed)) {
       throw new ValidationError('Mes de resumen inválido (formato esperado YYYY-MM)');
     }
-    statementMonth = trimmed;
+    const allowsStatementMonth =
+      account.type === 'credit_card' ||
+      (input.type === 'transfer' && toAccountType === 'credit_card');
+    if (allowsStatementMonth) {
+      statementMonth = trimmed;
+    }
   }
 
-  const allowsCategory = input.type === 'expense' || input.type === 'income';
-  const categoryId = allowsCategory ? (input.category_id ?? null) : null;
+  const categoryId =
+    input.type === 'expense' || input.type === 'income'
+      ? await validateCategoryForFlow(db, input.type, input.category_id)
+      : null;
 
-  const allowsInstallments = input.type === 'expense' || input.type === 'third_party';
+  const allowsInstallments =
+    (input.type === 'expense' || input.type === 'third_party') && account.type === 'credit_card';
   const rawInstallments =
-    allowsInstallments && input.installments_total !== undefined && input.installments_total !== null
+    input.installments_total !== undefined && input.installments_total !== null
       ? Math.trunc(Number(input.installments_total))
       : null;
+  if (
+    rawInstallments !== null &&
+    Number.isFinite(rawInstallments) &&
+    rawInstallments >= 2 &&
+    !allowsInstallments
+  ) {
+    throw new ValidationError('Las cuotas solo aplican a compras con tarjeta de crédito');
+  }
   const installmentsTotal =
-    rawInstallments !== null && Number.isFinite(rawInstallments) && rawInstallments >= 2
+    allowsInstallments &&
+    rawInstallments !== null &&
+    Number.isFinite(rawInstallments) &&
+    rawInstallments >= 2
       ? rawInstallments
       : null;
 
-  const defaultFirstMonth =
-    account.type === 'credit_card'
-      ? defaultCardStatementMonth(input.occurred_at, account.closing_day)
-      : input.occurred_at.slice(0, 7);
+  const defaultFirstMonth = defaultCardStatementMonth(input.occurred_at, account.closing_day);
   const firstInstallmentMonth = installmentsTotal
     ? (normalizeMonth(input.first_installment_month) ?? defaultFirstMonth)
     : null;
 
   const allowsThirdParty = input.type === 'third_party' || input.type === 'third_party_repayment';
   const thirdPartyName = allowsThirdParty ? (input.third_party_name?.trim() || null) : null;
+
+  const plannedItemId = await validateTransactionPlannedItem(db, input.type, input.planned_item_id);
 
   const id = input.id ?? shortId();
   const createdAt = new Date().toISOString();
@@ -2689,8 +2894,8 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
       `INSERT INTO transactions (
         id, type, amount, currency, account_id, to_account_id, to_amount, category_id,
         description, occurred_at, source, raw_input, telegram_message_id,
-        installments_total, first_installment_month, statement_month, budget_month, third_party_name, linked_group_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        installments_total, first_installment_month, statement_month, budget_month, third_party_name, linked_group_id, planned_item_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       id,
@@ -2712,6 +2917,7 @@ export async function createTransaction(db: D1Database, input: TransactionInput)
       budgetMonth,
       thirdPartyName,
       input.linked_group_id ?? null,
+      plannedItemId,
       createdAt
     )
     .run();
@@ -2777,33 +2983,51 @@ export async function createSharedPurchase(
     if (!isValidYearMonth(trimmed)) {
       throw new ValidationError('Mes de resumen inválido (formato esperado YYYY-MM)');
     }
-    statementMonth = trimmed;
+    if (account.type === 'credit_card') {
+      statementMonth = trimmed;
+    }
   }
 
   const ownAmount = round2(input.own_amount);
   const thirdAmount = round2(input.third_party_amount);
 
-  let ownCategoryId: string | null = input.category_id ?? null;
-  if (!ownCategoryId && ownAmount > 0) {
-    const otrosRow = await db.prepare("SELECT id FROM categories WHERE id = 'otros'").first<{ id: string }>();
-    ownCategoryId = otrosRow ? 'otros' : null;
+  let ownCategoryId: string | null = null;
+  if (ownAmount > 0) {
+    ownCategoryId = await validateCategoryForFlow(db, 'expense', input.category_id);
+    if (!ownCategoryId) {
+      const otrosRow = await db.prepare("SELECT id FROM categories WHERE id = 'otros'").first<{ id: string }>();
+      ownCategoryId = otrosRow ? 'otros' : null;
+    }
   }
 
   const rawInstallments =
     input.installments_total !== undefined && input.installments_total !== null
       ? Math.trunc(Number(input.installments_total))
       : null;
+  if (
+    rawInstallments !== null &&
+    Number.isFinite(rawInstallments) &&
+    rawInstallments >= 2 &&
+    account.type !== 'credit_card'
+  ) {
+    throw new ValidationError('Las cuotas solo aplican a compras con tarjeta de crédito');
+  }
   const installmentsTotal =
-    rawInstallments !== null && Number.isFinite(rawInstallments) && rawInstallments >= 2
+    account.type === 'credit_card' &&
+    rawInstallments !== null &&
+    Number.isFinite(rawInstallments) &&
+    rawInstallments >= 2
       ? rawInstallments
       : null;
-  const defaultFirstMonth =
-    account.type === 'credit_card'
-      ? defaultCardStatementMonth(input.occurred_at, account.closing_day)
-      : input.occurred_at.slice(0, 7);
+  const defaultFirstMonth = defaultCardStatementMonth(input.occurred_at, account.closing_day);
   const firstInstallmentMonth = installmentsTotal
     ? (normalizeMonth(input.first_installment_month) ?? defaultFirstMonth)
     : null;
+
+  const ownPlannedItemId =
+    ownAmount > 0
+      ? await validateTransactionPlannedItem(db, 'expense', input.planned_item_id)
+      : null;
 
   const uniqueTags = await resolveTagIds(db, input.tags ?? []);
 
@@ -2824,6 +3048,7 @@ export async function createSharedPurchase(
     category_id: string | null;
     desc: string;
     third_party_name: string | null;
+    planned_item_id: string | null;
   }) => {
     const txId = shortId();
     stmts.push(
@@ -2832,8 +3057,8 @@ export async function createSharedPurchase(
           `INSERT INTO transactions (
             id, type, amount, currency, account_id, to_account_id, category_id,
             description, occurred_at, source, raw_input, telegram_message_id,
-            installments_total, first_installment_month, statement_month, budget_month, third_party_name, linked_group_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            installments_total, first_installment_month, statement_month, budget_month, third_party_name, linked_group_id, planned_item_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           txId,
@@ -2854,6 +3079,7 @@ export async function createSharedPurchase(
           null,
           params.third_party_name,
           linkedGroupId,
+          params.planned_item_id,
           createdAt
         )
     );
@@ -2884,6 +3110,7 @@ export async function createSharedPurchase(
       budget_month: null,
       third_party_name: params.third_party_name,
       linked_group_id: linkedGroupId,
+      planned_item_id: params.planned_item_id,
       tags: [...uniqueTags],
       created_at: createdAt,
     });
@@ -2896,6 +3123,7 @@ export async function createSharedPurchase(
       category_id: ownCategoryId,
       desc: `${description} (mi parte)`,
       third_party_name: null,
+      planned_item_id: ownPlannedItemId,
     });
   }
 
@@ -2906,6 +3134,7 @@ export async function createSharedPurchase(
       category_id: null,
       desc: `${description} (parte ${thirdPartyName})`,
       third_party_name: thirdPartyName,
+      planned_item_id: null,
     });
   }
 
@@ -2964,6 +3193,7 @@ export async function updateTransaction(
       | 'statement_month'
       | 'budget_month'
       | 'third_party_name'
+      | 'planned_item_id'
       | 'tags'
     >
   >
@@ -3004,6 +3234,7 @@ export async function updateTransaction(
   if (!targetAcc) {
     throw new ValidationError('La cuenta seleccionada no existe');
   }
+  assertAccountAllowsTransactionType(targetAcc, nextType);
 
   let nextCurrency = targetAcc.currency;
   if (patch.currency !== undefined) {
@@ -3021,6 +3252,7 @@ export async function updateTransaction(
 
   let nextToAccountId: string | null = null;
   let nextToAmount: number | null = null;
+  let nextToAccountType: AccountType | null = null;
   if (nextType === 'transfer') {
     const candidateToId =
       patch.to_account_id !== undefined ? patch.to_account_id : existing.to_account_id;
@@ -3036,21 +3268,33 @@ export async function updateTransaction(
     });
     nextToAccountId = resolved.toAccountId;
     nextToAmount = resolved.toAmount;
+    nextToAccountType = resolved.toAccountType;
   }
 
-  const allowsCategory = nextType === 'expense' || nextType === 'income';
-  const nextCategoryId = allowsCategory
-    ? patch.category_id !== undefined
-      ? patch.category_id
-      : existing.category_id
-    : null;
+  let nextCategoryId: string | null = null;
+  if (nextType === 'expense' || nextType === 'income') {
+    if (patch.category_id !== undefined) {
+      nextCategoryId = await validateCategoryForFlow(db, nextType, patch.category_id);
+    } else if (nextType !== existing.type) {
+      nextCategoryId = await keepOrClearCategoryForFlow(db, nextType, existing.category_id);
+    } else {
+      nextCategoryId = existing.category_id;
+    }
+  }
 
   const allowsThirdParty = nextType === 'third_party' || nextType === 'third_party_repayment';
   const rawThirdParty =
     patch.third_party_name !== undefined ? patch.third_party_name : existing.third_party_name;
   const nextThirdPartyName = allowsThirdParty ? (rawThirdParty?.trim() || null) : null;
 
-  const allowsInstallments = nextType === 'expense' || nextType === 'third_party';
+  const allowsInstallments =
+    (nextType === 'expense' || nextType === 'third_party') && targetAcc.type === 'credit_card';
+  if (patch.installments_total !== undefined && patch.installments_total !== null) {
+    const explicitInst = Math.trunc(Number(patch.installments_total));
+    if (Number.isFinite(explicitInst) && explicitInst >= 2 && !allowsInstallments) {
+      throw new ValidationError('Las cuotas solo aplican a compras con tarjeta de crédito');
+    }
+  }
   const rawInstCandidate =
     patch.installments_total !== undefined ? patch.installments_total : existing.installments_total;
   const parsedInst =
@@ -3058,16 +3302,15 @@ export async function updateTransaction(
       ? Math.trunc(Number(rawInstCandidate))
       : null;
   const nextInstallmentsTotal =
-    parsedInst !== null && Number.isFinite(parsedInst) && parsedInst >= 2 ? parsedInst : null;
+    allowsInstallments && parsedInst !== null && Number.isFinite(parsedInst) && parsedInst >= 2
+      ? parsedInst
+      : null;
 
   const rawFirstMonth =
     patch.first_installment_month !== undefined
       ? patch.first_installment_month
       : existing.first_installment_month;
-  const defaultFirstMonth =
-    targetAcc.type === 'credit_card'
-      ? defaultCardStatementMonth(nextOccurredAt, targetAcc.closing_day)
-      : nextOccurredAt.slice(0, 7);
+  const defaultFirstMonth = defaultCardStatementMonth(nextOccurredAt, targetAcc.closing_day);
   const nextFirstInstallmentMonth = nextInstallmentsTotal
     ? (normalizeMonth(rawFirstMonth) ?? defaultFirstMonth)
     : null;
@@ -3083,6 +3326,12 @@ export async function updateTransaction(
       }
       nextStatementMonth = trimmed;
     }
+  }
+  const allowsStatementMonth =
+    targetAcc.type === 'credit_card' ||
+    (nextType === 'transfer' && nextToAccountType === 'credit_card');
+  if (!allowsStatementMonth) {
+    nextStatementMonth = null;
   }
 
   let nextBudgetMonth = existing.budget_month;
@@ -3101,12 +3350,31 @@ export async function updateTransaction(
     nextBudgetMonth = null;
   }
 
+  const candidatePlannedId =
+    patch.planned_item_id !== undefined ? patch.planned_item_id : existing.planned_item_id ?? null;
+  const nextPlannedItemId =
+    nextType === 'expense' || nextType === 'income'
+      ? patch.planned_item_id !== undefined
+        ? await validateTransactionPlannedItem(db, nextType, candidatePlannedId)
+        : candidatePlannedId
+          ? (await db
+              .prepare('SELECT id, type FROM planned_items WHERE id = ?')
+              .bind(candidatePlannedId)
+              .first<{ id: string; type: PlannedItemType }>())?.type === nextType
+            ? candidatePlannedId
+            : null
+          : null
+      : patch.planned_item_id !== undefined && patch.planned_item_id
+        ? await validateTransactionPlannedItem(db, nextType, patch.planned_item_id)
+        : null;
+
   await db
     .prepare(
       `UPDATE transactions
        SET type = ?, amount = ?, currency = ?, account_id = ?, to_account_id = ?, to_amount = ?,
            category_id = ?, description = ?, occurred_at = ?,
-           installments_total = ?, first_installment_month = ?, statement_month = ?, budget_month = ?, third_party_name = ?
+           installments_total = ?, first_installment_month = ?, statement_month = ?, budget_month = ?, third_party_name = ?,
+           planned_item_id = ?
        WHERE id = ?`
     )
     .bind(
@@ -3124,6 +3392,7 @@ export async function updateTransaction(
       nextStatementMonth,
       nextBudgetMonth,
       nextThirdPartyName,
+      nextPlannedItemId,
       id
     )
     .run();
@@ -3232,6 +3501,7 @@ export async function getPeriodSummary(
       basis: options.basis ?? 'cash',
       statementMonth: options.statementMonth,
       recurringItems: snapshot.recurringItems,
+      plannedItems: snapshot.plannedItems,
       today: options.today,
       precomputedAccounts: snapshot.accountsWithBalances,
       precomputedThirdParty: snapshot.thirdParty,
@@ -3313,6 +3583,10 @@ export async function createRecurringItem(db: D1Database, input: RecurringItemIn
   if (!account) {
     throw new ValidationError('La cuenta seleccionada no existe');
   }
+  const recurringType = input.type === 'income' ? 'income' : 'expense';
+  if (recurringType === 'income' && account.type === 'credit_card') {
+    throw new ValidationError('Un ingreso fijo no puede asignarse a una tarjeta de crédito');
+  }
 
   if (input.currency !== undefined && input.currency !== null && input.currency.trim() !== '') {
     const normalized = normalizeCurrency(input.currency);
@@ -3344,6 +3618,8 @@ export async function createRecurringItem(db: D1Database, input: RecurringItemIn
     startMonth = trimmed;
   }
 
+  const categoryId = await validateCategoryForFlow(db, recurringType, input.category_id);
+
   const id = shortId();
   const createdAt = new Date().toISOString();
   await db
@@ -3354,11 +3630,11 @@ export async function createRecurringItem(db: D1Database, input: RecurringItemIn
     .bind(
       id,
       cleanName,
-      input.type === 'income' ? 'income' : 'expense',
+      recurringType,
       round2(input.amount),
       currency,
       input.account_id,
-      input.category_id ?? null,
+      categoryId,
       input.day_of_month ?? null,
       startMonth,
       input.active ?? 1,
@@ -3397,6 +3673,11 @@ export async function updateRecurringItem(
   if (!account) {
     throw new ValidationError('La cuenta seleccionada no existe');
   }
+  const nextType =
+    patch.type !== undefined ? (patch.type === 'income' ? 'income' : 'expense') : existing.type;
+  if (nextType === 'income' && account.type === 'credit_card') {
+    throw new ValidationError('Un ingreso fijo no puede asignarse a una tarjeta de crédito');
+  }
 
   let nextCurrency = account.currency;
   if (patch.currency !== undefined) {
@@ -3433,6 +3714,15 @@ export async function updateRecurringItem(
     }
   }
 
+  let nextCategoryId: string | null;
+  if (patch.category_id !== undefined) {
+    nextCategoryId = await validateCategoryForFlow(db, nextType, patch.category_id);
+  } else if (nextType !== existing.type) {
+    nextCategoryId = await keepOrClearCategoryForFlow(db, nextType, existing.category_id);
+  } else {
+    nextCategoryId = existing.category_id;
+  }
+
   await db
     .prepare(
       `UPDATE recurring_items
@@ -3441,11 +3731,11 @@ export async function updateRecurringItem(
     )
     .bind(
       nextName,
-      patch.type !== undefined ? (patch.type === 'income' ? 'income' : 'expense') : existing.type,
+      nextType,
       round2(nextAmount),
       nextCurrency,
       nextAccountId,
-      patch.category_id !== undefined ? patch.category_id : existing.category_id,
+      nextCategoryId,
       patch.day_of_month !== undefined ? patch.day_of_month : existing.day_of_month,
       nextStartMonth,
       patch.active !== undefined ? patch.active : existing.active,
@@ -3502,4 +3792,441 @@ export async function getFutureProjection(
     monthsAhead,
     fxRates
   );
+}
+
+// ---------- Planned Future Items ----------
+
+async function validateTransactionPlannedItem(
+  db: D1Database,
+  txType: TransactionType,
+  rawPlannedItemId: string | null | undefined
+): Promise<string | null> {
+  if (rawPlannedItemId === undefined || rawPlannedItemId === null) return null;
+  const trimmed = String(rawPlannedItemId).trim();
+  if (!trimmed) return null;
+
+  if (txType !== 'expense' && txType !== 'income') {
+    throw new ValidationError('Solo los gastos e ingresos pueden vincularse a un ítem del plan');
+  }
+
+  const planned = await db
+    .prepare('SELECT id, type FROM planned_items WHERE id = ?')
+    .bind(trimmed)
+    .first<{ id: string; type: PlannedItemType }>();
+  if (!planned) {
+    throw new ValidationError('El ítem del plan seleccionado no existe');
+  }
+  if (planned.type !== txType) {
+    throw new ValidationError('El tipo del movimiento no coincide con el tipo del ítem del plan');
+  }
+  return planned.id;
+}
+
+export async function listPlannedItems(db: D1Database): Promise<PlannedItem[]> {
+  const res = await db
+    .prepare(
+      "SELECT * FROM planned_items ORDER BY status ASC, target_month ASC, COALESCE(target_date, target_month || '-99') ASC, created_at ASC"
+    )
+    .all<PlannedItem>();
+  return res.results ?? [];
+}
+
+export async function listActivePlannedItems(db: D1Database): Promise<PlannedItem[]> {
+  const res = await db
+    .prepare(
+      "SELECT * FROM planned_items WHERE status = 'planned' ORDER BY target_month ASC, COALESCE(target_date, target_month || '-99') ASC, created_at ASC"
+    )
+    .all<PlannedItem>();
+  return res.results ?? [];
+}
+
+export async function getPlannedItemById(db: D1Database, id: string): Promise<PlannedItem | null> {
+  return db.prepare('SELECT * FROM planned_items WHERE id = ?').bind(id).first<PlannedItem>();
+}
+
+export async function listTransactionsForPlannedItem(
+  db: D1Database,
+  plannedItemId: string
+): Promise<Transaction[] | null> {
+  const plan = await getPlannedItemById(db, plannedItemId);
+  if (!plan) return null;
+  const res = await db
+    .prepare(
+      'SELECT * FROM transactions WHERE planned_item_id = ? AND type = ? ORDER BY occurred_at DESC, created_at DESC'
+    )
+    .bind(plannedItemId, plan.type)
+    .all<RawTransactionRow>();
+  return hydrateTransactionTags(db, res.results ?? []);
+}
+
+export async function listPlannedLinkedTotals(
+  db: D1Database
+): Promise<Record<string, PlannedLinkedTotals>> {
+  const res = await db
+    .prepare(SQL_PLANNED_LINKED_TOTALS)
+    .all<{ planned_item_id: string; currency: string; total: number; cnt: number }>();
+  const totals: Record<string, PlannedLinkedTotals> = {};
+  for (const row of res.results ?? []) {
+    const entry = totals[row.planned_item_id] ?? { ars: 0, usd: 0, brl: 0, count: 0 };
+    const amt = round2(Number(row.total ?? 0));
+    const cnt = Number(row.cnt ?? 0);
+    if (row.currency === 'USD') entry.usd = round2(entry.usd + amt);
+    else if (row.currency === 'BRL') entry.brl = round2(entry.brl + amt);
+    else entry.ars = round2(entry.ars + amt);
+    entry.count += cnt;
+    totals[row.planned_item_id] = entry;
+  }
+  return totals;
+}
+
+async function validatePlannedRefs(
+  db: D1Database,
+  refs: {
+    type: PlannedItemType;
+    account_id: string | null;
+    category_id: string | null;
+  }
+): Promise<Account | null> {
+  let account: Account | null = null;
+  if (refs.account_id) {
+    account = await db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .bind(refs.account_id)
+      .first<Account>();
+    if (!account) {
+      throw new ValidationError('La cuenta seleccionada no existe');
+    }
+    if (refs.type === 'income' && account.type === 'credit_card') {
+      throw new ValidationError('Un ingreso planeado no puede asignarse a una tarjeta de crédito');
+    }
+  }
+  await validateCategoryForFlow(db, refs.type, refs.category_id);
+  return account;
+}
+
+export async function createPlannedItem(
+  db: D1Database,
+  input: PlannedItemInput
+): Promise<PlannedItem> {
+  const cleanName = typeof input.name === 'string' ? input.name.trim() : '';
+  if (!cleanName) {
+    throw new ValidationError('El nombre es obligatorio');
+  }
+  if (input.type !== 'income' && input.type !== 'expense') {
+    throw new ValidationError('El tipo debe ser income o expense');
+  }
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ValidationError('El monto debe ser mayor a 0');
+  }
+
+  const currency = normalizeCurrency(input.currency, 'ARS');
+  if (!currency) {
+    throw new ValidationError(`Moneda inválida. Soportadas: ${SUPPORTED_CURRENCIES.join(', ')}`);
+  }
+
+  let targetDate: string | null = null;
+  if (input.target_date !== undefined && input.target_date !== null && input.target_date.trim() !== '') {
+    const trimmed = input.target_date.trim();
+    if (!isValidIsoDate(trimmed)) {
+      throw new ValidationError('target_date inválida (formato esperado YYYY-MM-DD)');
+    }
+    targetDate = trimmed;
+  }
+
+  const rawTargetMonth = typeof input.target_month === 'string' ? input.target_month.trim() : '';
+  const targetMonth = rawTargetMonth || (targetDate ? targetDate.slice(0, 7) : '');
+  if (!isValidYearMonth(targetMonth)) {
+    throw new ValidationError('target_month inválido (formato esperado YYYY-MM)');
+  }
+  if (targetDate && targetDate.slice(0, 7) !== targetMonth) {
+    throw new ValidationError('La fecha objetivo debe pertenecer al mes seleccionado');
+  }
+
+  const accountId =
+    input.account_id && input.account_id.trim() ? input.account_id.trim() : null;
+  const categoryId =
+    input.category_id && input.category_id.trim() ? input.category_id.trim() : null;
+
+  await validatePlannedRefs(db, {
+    type: input.type,
+    account_id: accountId,
+    category_id: categoryId,
+  });
+
+  const enabled = input.enabled === 0 ? 0 : 1;
+  const status: PlannedItemStatus = input.status === 'completed' ? 'completed' : 'planned';
+  const notes =
+    typeof input.notes === 'string' && input.notes.trim().length > 0 ? input.notes.trim() : null;
+
+  const id = shortId();
+  const createdAt = new Date().toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO planned_items (
+        id, name, type, amount, currency, target_month, target_date,
+        account_id, category_id, enabled, status, notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      cleanName,
+      input.type,
+      round2(amount),
+      currency,
+      targetMonth,
+      targetDate,
+      accountId,
+      categoryId,
+      enabled,
+      status,
+      notes,
+      createdAt
+    )
+    .run();
+
+  const row = await getPlannedItemById(db, id);
+  if (!row) throw new Error('No se pudo crear el ítem planeado');
+  return row;
+}
+
+export async function updatePlannedItem(
+  db: D1Database,
+  id: string,
+  patch: PlannedItemPatch
+): Promise<PlannedItem | null> {
+  const existing = await getPlannedItemById(db, id);
+  if (!existing) return null;
+
+  const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+  if (!nextName) {
+    throw new ValidationError('El nombre es obligatorio');
+  }
+
+  const nextType: PlannedItemType =
+    patch.type !== undefined
+      ? patch.type === 'income' || patch.type === 'expense'
+        ? patch.type
+        : (() => {
+            throw new ValidationError('El tipo debe ser income o expense');
+          })()
+      : existing.type;
+
+  if (nextType !== existing.type) {
+    const linked = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM transactions WHERE planned_item_id = ?')
+      .bind(id)
+      .first<{ cnt: number }>();
+    if ((linked?.cnt ?? 0) > 0) {
+      throw new ConflictError(
+        'No podés cambiar el tipo de un ítem del plan que ya tiene movimientos vinculados'
+      );
+    }
+  }
+
+  const nextAmount = patch.amount !== undefined ? Number(patch.amount) : existing.amount;
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    throw new ValidationError('El monto debe ser mayor a 0');
+  }
+
+  const nextCurrency =
+    patch.currency !== undefined
+      ? normalizeCurrency(patch.currency)
+      : existing.currency;
+  if (!nextCurrency) {
+    throw new ValidationError(`Moneda inválida. Soportadas: ${SUPPORTED_CURRENCIES.join(', ')}`);
+  }
+
+  let nextTargetDate = existing.target_date;
+  if (patch.target_date !== undefined) {
+    if (patch.target_date === null || patch.target_date.trim() === '') {
+      nextTargetDate = null;
+    } else {
+      const trimmed = patch.target_date.trim();
+      if (!isValidIsoDate(trimmed)) {
+        throw new ValidationError('target_date inválida (formato esperado YYYY-MM-DD)');
+      }
+      nextTargetDate = trimmed;
+    }
+  }
+
+  let nextTargetMonth = existing.target_month;
+  if (patch.target_month !== undefined) {
+    const trimmed = patch.target_month.trim();
+    if (!isValidYearMonth(trimmed)) {
+      throw new ValidationError('target_month inválido (formato esperado YYYY-MM)');
+    }
+    nextTargetMonth = trimmed;
+    if (patch.target_date === undefined && nextTargetDate && nextTargetDate.slice(0, 7) !== nextTargetMonth) {
+      nextTargetDate = null;
+    }
+  } else if (patch.target_date !== undefined && nextTargetDate) {
+    nextTargetMonth = nextTargetDate.slice(0, 7);
+  }
+
+  if (nextTargetDate && nextTargetDate.slice(0, 7) !== nextTargetMonth) {
+    throw new ValidationError('La fecha objetivo debe pertenecer al mes seleccionado');
+  }
+
+  const nextAccountId =
+    patch.account_id !== undefined
+      ? patch.account_id && patch.account_id.trim()
+        ? patch.account_id.trim()
+        : null
+      : existing.account_id;
+
+  const nextCategoryId =
+    patch.category_id !== undefined
+      ? patch.category_id && patch.category_id.trim()
+        ? patch.category_id.trim()
+        : null
+      : nextType !== existing.type
+        ? await keepOrClearCategoryForFlow(db, nextType, existing.category_id)
+        : existing.category_id;
+
+  await validatePlannedRefs(db, {
+    type: nextType,
+    account_id: nextAccountId,
+    category_id: nextCategoryId,
+  });
+
+  const nextEnabled =
+    patch.enabled !== undefined ? (patch.enabled === 0 ? 0 : 1) : existing.enabled;
+  const nextStatus: PlannedItemStatus =
+    patch.status !== undefined
+      ? patch.status === 'completed' || patch.status === 'planned'
+        ? patch.status
+        : (() => {
+            throw new ValidationError('Estado inválido (planned o completed)');
+          })()
+      : existing.status;
+
+  const nextNotes =
+    patch.notes !== undefined
+      ? patch.notes && patch.notes.trim().length > 0
+        ? patch.notes.trim()
+        : null
+      : existing.notes;
+
+  await db
+    .prepare(
+      `UPDATE planned_items
+       SET name = ?, type = ?, amount = ?, currency = ?, target_month = ?, target_date = ?,
+           account_id = ?, category_id = ?, enabled = ?, status = ?, notes = ?
+       WHERE id = ?`
+    )
+    .bind(
+      nextName,
+      nextType,
+      round2(nextAmount),
+      nextCurrency,
+      nextTargetMonth,
+      nextTargetDate,
+      nextAccountId,
+      nextCategoryId,
+      nextEnabled,
+      nextStatus,
+      nextNotes,
+      id
+    )
+    .run();
+
+  return getPlannedItemById(db, id);
+}
+
+export async function deletePlannedItem(db: D1Database, id: string): Promise<boolean> {
+  const res = await db.prepare('DELETE FROM planned_items WHERE id = ?').bind(id).run();
+  return (res.meta.changes ?? 0) > 0;
+}
+
+export async function realizePlannedItem(
+  db: D1Database,
+  id: string,
+  input: RealizePlannedItemInput = {},
+  tz = 'America/Argentina/Buenos_Aires'
+): Promise<{ transaction: Transaction; plannedItem: PlannedItem } | null> {
+  const existing = await getPlannedItemById(db, id);
+  if (!existing) return null;
+  if (existing.status === 'completed') {
+    throw new ConflictError('Este ítem planeado ya fue marcado como completado');
+  }
+
+  let accountId =
+    input.account_id && input.account_id.trim()
+      ? input.account_id.trim()
+      : existing.account_id;
+
+  if (!accountId) {
+    const fallback = await db
+      .prepare(
+        `SELECT id FROM accounts
+         WHERE type != 'credit_card' AND currency = ?
+         ORDER BY is_default DESC, created_at ASC
+         LIMIT 1`
+      )
+      .bind(existing.currency)
+      .first<{ id: string }>();
+    if (fallback) {
+      accountId = fallback.id;
+    } else {
+      throw new ValidationError('Seleccioná una cuenta para registrar el movimiento real');
+    }
+  }
+
+  const targetAcc = await db
+    .prepare('SELECT * FROM accounts WHERE id = ?')
+    .bind(accountId)
+    .first<Account>();
+  if (!targetAcc) {
+    throw new ValidationError('La cuenta seleccionada no existe');
+  }
+  if (existing.type === 'income' && targetAcc.type === 'credit_card') {
+    throw new ValidationError('Un ingreso no puede registrarse en una tarjeta de crédito');
+  }
+
+  const amount = input.amount !== undefined ? Number(input.amount) : existing.amount;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ValidationError('El monto debe ser mayor a 0');
+  }
+
+  const occurredAt =
+    input.occurred_at && input.occurred_at.trim()
+      ? input.occurred_at.trim()
+      : todayInTimezone(tz);
+  if (!isValidIsoDate(occurredAt)) {
+    throw new ValidationError('Fecha inválida (formato esperado YYYY-MM-DD)');
+  }
+
+  const description =
+    input.description && input.description.trim() ? input.description.trim() : existing.name;
+
+  const tx = await createTransaction(db, {
+    type: existing.type,
+    amount: round2(amount),
+    currency: input.currency && input.currency.trim() ? input.currency : targetAcc.currency,
+    account_id: targetAcc.id,
+    category_id: input.category_id !== undefined ? input.category_id : existing.category_id,
+    description,
+    occurred_at: occurredAt,
+    source: 'web',
+    budget_month: input.budget_month ?? null,
+    statement_month: input.statement_month ?? null,
+    installments_total: input.installments_total ?? null,
+    first_installment_month: input.first_installment_month ?? null,
+    planned_item_id: existing.id,
+    tags: input.tags ?? [],
+  });
+
+  if (input.close_plan !== false) {
+    await db
+      .prepare("UPDATE planned_items SET status = 'completed' WHERE id = ?")
+      .bind(id)
+      .run();
+  }
+
+  const updated = await getPlannedItemById(db, id);
+  if (!updated) throw new Error('No se pudo actualizar el ítem planeado');
+
+  return { transaction: tx, plannedItem: updated };
 }

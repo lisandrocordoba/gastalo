@@ -20,7 +20,17 @@ import {
   sanitizeParsedIntent,
   sumBatchItemsExact,
 } from '../src/gemini';
-import type { Account, Category, RecurringItem, Tag, Transaction } from '../src/types';
+import { computeLiquidityPlan, computePlannerContext } from '../src/planner';
+import { computeLiquidityPlan as webComputeLiquidityPlan } from '../web/src/utils/liquidityPlanner';
+import type {
+  Account,
+  Category,
+  PlannedItem,
+  PlannerContext,
+  RecurringItem,
+  Tag,
+  Transaction,
+} from '../src/types';
 import {
   addMonths,
   arrayBufferToBase64,
@@ -2918,5 +2928,655 @@ describe('batch capture extraction sanitization and exact summation', () => {
     expect(
       resolveBatchOccurredAt([{ date: '2027-01-12', included: true }], '2027-02-01')
     ).toBe('2027-01-31');
+  });
+});
+
+describe('liquidity planner & simulator (computePlannerContext + computeLiquidityPlan)', () => {
+  const baseAccounts: Account[] = [
+    {
+      id: 'wallet_ars',
+      name: 'Billetera ARS',
+      type: 'wallet',
+      currency: 'ARS',
+      initial_balance: 600000,
+      color: '#009EE3',
+      is_default: 1,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'savings_ars',
+      name: 'Reservas ARS',
+      type: 'savings',
+      currency: 'ARS',
+      initial_balance: 400000,
+      color: '#0EA5E9',
+      is_default: 0,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'savings_usd',
+      name: 'Ahorro USD',
+      type: 'savings',
+      currency: 'USD',
+      initial_balance: 500,
+      color: '#22C55E',
+      is_default: 0,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'card_ars',
+      name: 'Tarjeta ARS',
+      type: 'credit_card',
+      currency: 'ARS',
+      initial_balance: 0,
+      color: '#18181B',
+      is_default: 0,
+      closing_day: 25,
+      due_day: 10,
+      created_at: '2026-01-01',
+    },
+    {
+      id: 'card_usd',
+      name: 'Tarjeta USD',
+      type: 'credit_card',
+      currency: 'USD',
+      initial_balance: 0,
+      color: '#18181B',
+      is_default: 0,
+      closing_day: 25,
+      due_day: 10,
+      created_at: '2026-01-01',
+    },
+  ];
+
+  const makeTx = (
+    overrides: Partial<Transaction> &
+      Pick<Transaction, 'id' | 'type' | 'amount' | 'account_id' | 'description' | 'occurred_at'>
+  ): Transaction => ({
+    currency: 'ARS',
+    to_account_id: null,
+    to_amount: null,
+    category_id: null,
+    source: 'test',
+    raw_input: null,
+    telegram_message_id: null,
+    installments_total: null,
+    first_installment_month: null,
+    statement_month: null,
+    budget_month: null,
+    third_party_name: null,
+    linked_group_id: null,
+    tags: [],
+    created_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  });
+
+  const makePlanned = (
+    overrides: Partial<PlannedItem> &
+      Pick<PlannedItem, 'id' | 'name' | 'type' | 'amount' | 'target_month'>
+  ): PlannedItem => ({
+    currency: 'ARS',
+    target_date: null,
+    account_id: null,
+    category_id: null,
+    enabled: 1,
+    status: 'planned',
+    notes: null,
+    created_at: '2026-12-01T00:00:00Z',
+    ...overrides,
+  });
+
+  it('includes 1-pay credit card purchases, deducts directly linked expenses & partial incomes without double-counting, and reconciles final running balance', () => {
+    const today = '2026-12-04';
+    const txs: Transaction[] = [
+      // 1-pay card purchase before closing -> Dec statement (due 2026-12-10)
+      makeTx({
+        id: 'tc_dec_1',
+        type: 'expense',
+        amount: 200000,
+        account_id: 'card_ars',
+        description: 'Supermercado 1 pago',
+        occurred_at: '2026-11-10',
+      }),
+      // 1-pay card purchase AFTER closing (day 28 > 25) -> Jan statement (due 2027-01-10), directly linked to p_vacaciones
+      makeTx({
+        id: 'tc_jan_flights',
+        type: 'expense',
+        amount: 300000,
+        account_id: 'card_ars',
+        description: 'Vuelos 1 pago',
+        occurred_at: '2026-11-28',
+        planned_item_id: 'p_vacaciones',
+      }),
+      // Third-party tx must NEVER reduce personal budget even if mistakenly referencing a plan
+      makeTx({
+        id: 'tc_third_vac',
+        type: 'third_party',
+        amount: 50000,
+        account_id: 'card_ars',
+        description: 'Pasaje tercero',
+        occurred_at: '2026-11-28',
+        third_party_name: 'Tercero A',
+        planned_item_id: 'p_vacaciones',
+      }),
+      // Unlinked liquid expense tagged #vacaciones (another trip) must NOT affect p_vacaciones!
+      makeTx({
+        id: 'liq_vac_old',
+        type: 'expense',
+        amount: 80000,
+        account_id: 'wallet_ars',
+        description: 'Valija otro viaje',
+        occurred_at: '2026-10-15',
+        tags: ['vacaciones'],
+      }),
+      // Another unlinked card expense tagged #vacaciones (overlapping trip) must NOT affect p_vacaciones!
+      makeTx({
+        id: 'tc_vac_later',
+        type: 'expense',
+        amount: 95000,
+        account_id: 'card_ars',
+        description: 'Viaje posterior',
+        occurred_at: '2026-12-03',
+        statement_month: '2027-02',
+        tags: ['vacaciones'],
+      }),
+      // Partial advance on Aguinaldo (100k already received -> reduces remaining Aguinaldo from 450k to 350k)
+      makeTx({
+        id: 'inc_aguinaldo_part',
+        type: 'income',
+        amount: 100000,
+        account_id: 'wallet_ars',
+        description: 'Adelanto aguinaldo',
+        occurred_at: '2026-12-02',
+        planned_item_id: 'p_aguinaldo',
+      }),
+      // 6-installment purchase starting 2026-12 -> cuotas 4-6 fall beyond 3-month horizon!
+      makeTx({
+        id: 'tc_inst_6',
+        type: 'expense',
+        amount: 300000,
+        account_id: 'card_ars',
+        description: 'Electrodomestico',
+        occurred_at: '2026-11-20',
+        installments_total: 6,
+        first_installment_month: '2026-12',
+      }),
+    ];
+
+    const recurring: RecurringItem[] = [
+      {
+        id: 'rec_net',
+        name: 'Internet',
+        type: 'expense',
+        amount: 30000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        category_id: 'servicios',
+        day_of_month: 15,
+        start_month: '2026-01',
+        active: 1,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'rec_stream',
+        name: 'Streaming',
+        type: 'expense',
+        amount: 15000,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        category_id: 'suscripciones',
+        day_of_month: 20,
+        start_month: '2026-01',
+        active: 1,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'rec_salary',
+        name: 'Sueldo',
+        type: 'income',
+        amount: 900000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        category_id: 'sueldo',
+        day_of_month: 1, // day 1 < today (day 4) -> should NOT double-count in Dec!
+        start_month: '2026-01',
+        active: 1,
+        created_at: '2026-01-01',
+      },
+    ];
+
+    const planned: PlannedItem[] = [
+      makePlanned({
+        id: 'p_aguinaldo',
+        name: 'Aguinaldo',
+        type: 'income',
+        amount: 450000,
+        target_month: '2026-12',
+        target_date: '2026-12-18',
+      }),
+      makePlanned({
+        id: 'p_vacaciones',
+        name: 'Vacaciones',
+        type: 'expense',
+        amount: 800000,
+        target_month: '2027-01',
+        target_date: '2027-01-15',
+      }),
+      makePlanned({
+        id: 'p_regalos',
+        name: 'Regalos',
+        type: 'expense',
+        amount: 120000,
+        target_month: '2026-12',
+        target_date: '2026-12-22',
+      }),
+    ];
+
+    const accountsWithBalances = computeAccountBalances(baseAccounts, txs);
+    // Wallet ARS = 600k - 80k + 100k = 620k; Reservas ARS = 400k => Base ARS = 1,020,000
+    const ctx = computePlannerContext({
+      accounts: baseAccounts,
+      accountsWithBalances,
+      transactions: txs,
+      recurringItems: recurring,
+      plannedItems: planned,
+      today,
+    });
+
+    const plan = computeLiquidityPlan(accountsWithBalances, recurring, planned, ctx, {
+      today,
+      horizonMonths: 3,
+      includeRecurringIncomes: false,
+      fxRates: { usd_to_ars: 1200, brl_to_ars: 210 },
+    });
+
+    expect(plan.base_liquidity_ars).toBe(1020000);
+    expect(plan.selected_account_ids).toEqual(['wallet_ars', 'savings_ars']);
+
+    // Check Vacaciones evaluation: linked = 300k (1 tx, ignores third_party & unlinked #vacaciones), remaining = 500k
+    const vacEval = plan.planned_evaluations.find((e) => e.item.id === 'p_vacaciones')!;
+    expect(vacEval.linked_count).toBe(1);
+    expect(vacEval.linked_ars).toBe(300000);
+    expect(vacEval.remaining_ars).toBe(500000);
+    expect(vacEval.progress_pct).toBe(38);
+    expect(vacEval.is_over_budget).toBe(false);
+
+    // Check Aguinaldo evaluation: linked = 100k (1 tx), remaining = 350k (symmetric deduction!)
+    const agEval = plan.planned_evaluations.find((e) => e.item.id === 'p_aguinaldo')!;
+    expect(agEval.linked_count).toBe(1);
+    expect(agEval.linked_ars).toBe(100000);
+    expect(agEval.remaining_ars).toBe(350000);
+    expect(agEval.is_over_budget).toBe(false);
+
+    // Card statements in 3m horizon (Dec, Jan, Feb): 265k + 415k + 160k = 840k
+    expect(plan.card_statements_total_ars).toBe(840000);
+
+    // Beyond horizon (Mar, Apr, May): 3 statements * (50k inst + 15k Streaming) = 195k
+    expect(plan.beyond_horizon_card_count).toBe(3);
+    expect(plan.beyond_horizon_card_ars).toBe(195000);
+
+    // Liquid recurring expenses (Internet 30k on day 15 in Dec, Jan, Feb) = 90k
+    expect(plan.recurring_expenses_total_ars).toBe(90000);
+    expect(plan.recurring_incomes_total_ars).toBe(0);
+
+    // Planned expenses remaining = 500k (Vacaciones) + 120k (Regalos) = 620k
+    expect(plan.planned_expenses_remaining_ars).toBe(620000);
+    // Planned incomes remaining = 350k (450k - 100k already received!)
+    expect(plan.planned_incomes_total_ars).toBe(350000);
+
+    // Conservative free today = 1,020k - 840k - 90k - 620k = -530k
+    expect(plan.free_today_conservative_ars).toBe(-530000);
+    // Projected with plan = -530k + 350k = -180k (exact same net projection — zero double-counting of the 100k advance!)
+    expect(plan.projected_with_plan_ars).toBe(-180000);
+    expect(plan.timeline[plan.timeline.length - 1].running_balance_ars).toBe(
+      plan.projected_with_plan_ars
+    );
+
+    // Now turn ON recurring incomes -> Sueldo (day 1) adds Jan & Feb ONLY (+1.8M, NOT Dec!)
+    const withSalary = computeLiquidityPlan(accountsWithBalances, recurring, planned, ctx, {
+      today,
+      horizonMonths: 3,
+      includeRecurringIncomes: true,
+      fxRates: { usd_to_ars: 1200, brl_to_ars: 210 },
+    });
+    expect(withSalary.recurring_incomes_total_ars).toBe(1800000);
+    // Conservative free today MUST remain identical (-530k)!
+    expect(withSalary.free_today_conservative_ars).toBe(-530000);
+    expect(withSalary.projected_with_plan_ars).toBe(1620000);
+    expect(withSalary.timeline[withSalary.timeline.length - 1].running_balance_ars).toBe(1620000);
+  });
+
+  it('detects chronological cash dips before an expected income and handles over-budget linked expenses & USD account opt-in', () => {
+    const today = '2026-12-04';
+    const txs: Transaction[] = [
+      makeTx({
+        id: 'big_card',
+        type: 'expense',
+        amount: 1100000,
+        account_id: 'card_ars',
+        description: 'Resumen alto',
+        occurred_at: '2026-11-15',
+      }),
+      makeTx({
+        id: 'over_plan_tx',
+        type: 'expense',
+        amount: 250000,
+        account_id: 'wallet_ars',
+        description: 'Compra excedida',
+        occurred_at: '2026-12-02',
+        planned_item_id: 'p_regalos_over',
+      }),
+    ];
+
+    const planned: PlannedItem[] = [
+      makePlanned({
+        id: 'p_aguinaldo',
+        name: 'Aguinaldo',
+        type: 'income',
+        amount: 600000,
+        target_month: '2026-12',
+        target_date: '2026-12-18',
+      }),
+      makePlanned({
+        id: 'p_regalos_over',
+        name: 'Regalos',
+        type: 'expense',
+        amount: 200000,
+        target_month: '2026-12',
+      }),
+      // Disabled USD item should NOT trigger missing_fx_currencies when USD rate is absent
+      makePlanned({
+        id: 'p_disabled_usd',
+        name: 'Opcional USD',
+        type: 'expense',
+        amount: 100,
+        currency: 'USD',
+        target_month: '2026-12',
+        enabled: 0,
+      }),
+    ];
+
+    const accountsWithBalances = computeAccountBalances(baseAccounts, txs);
+    // Base ARS = (600k - 250k) + 400k = 750k
+    const ctx = computePlannerContext({
+      accounts: baseAccounts,
+      accountsWithBalances,
+      transactions: txs,
+      recurringItems: [],
+      plannedItems: planned,
+      today,
+    });
+
+    const plan = computeLiquidityPlan(accountsWithBalances, [], planned, ctx, {
+      today,
+      horizonMonths: 1,
+      fxRates: null,
+    });
+
+    // Over-budget plan has 0 remaining and is flagged over budget
+    const overEval = plan.planned_evaluations.find((e) => e.item.id === 'p_regalos_over')!;
+    expect(overEval.linked_count).toBe(1);
+    expect(overEval.linked_ars).toBe(250000);
+    expect(overEval.remaining_ars).toBe(0);
+    expect(overEval.is_over_budget).toBe(true);
+    expect(overEval.over_budget_ars).toBe(50000);
+    expect(plan.missing_fx_currencies).toEqual([]);
+
+    // Dec 10 card (-1.1M) drops balance from 750k to -350k; Dec 18 Aguinaldo (+600k) brings it to +250k!
+    expect(plan.projected_with_plan_ars).toBe(250000);
+    expect(plan.has_cash_dip).toBe(true);
+    expect(plan.min_balance_ars).toBe(-350000);
+    expect(plan.min_balance_date).toBe('2026-12-10');
+
+    // Opting in USD savings (500 USD * 1200 = +600k -> base 1.35M) eliminates the dip!
+    const withUsd = computeLiquidityPlan(accountsWithBalances, [], planned, ctx, {
+      today,
+      horizonMonths: 1,
+      selectedAccountIds: ['wallet_ars', 'savings_ars', 'savings_usd'],
+      fxRates: { usd_to_ars: 1200 },
+    });
+    expect(withUsd.base_liquidity_ars).toBe(1350000);
+    expect(withUsd.has_cash_dip).toBe(false);
+    expect(withUsd.min_balance_ars).toBe(250000);
+    expect(withUsd.projected_with_plan_ars).toBe(850000);
+  });
+
+  it('sanitizes planned_item_id in Gemini intents strictly by active status and matching type', () => {
+    const activePlans: PlannedItem[] = [
+      makePlanned({
+        id: 'p_costa',
+        name: 'Finde largo costa',
+        type: 'expense',
+        amount: 300000,
+        target_month: '2026-12',
+      }),
+      makePlanned({
+        id: 'p_aguinaldo',
+        name: 'Aguinaldo',
+        type: 'income',
+        amount: 500000,
+        target_month: '2026-12',
+      }),
+      makePlanned({
+        id: 'p_closed',
+        name: 'Viaje cerrado',
+        type: 'expense',
+        amount: 100000,
+        target_month: '2026-11',
+        status: 'completed',
+      }),
+    ];
+    const cats: Category[] = [
+      { id: 'viajes', name: 'Viajes / Vacaciones', icon: '✈️', type: 'expense', color: '#38BDF8' },
+      { id: 'otros', name: 'Otros', icon: '📦', type: 'both', color: '#9E9E9E' },
+    ];
+
+    const res = sanitizeParsedIntent(
+      {
+        intent: 'record',
+        transactions: [
+          {
+            type: 'expense',
+            amount: 45000,
+            currency: 'ARS',
+            account_id: 'wallet_ars',
+            category_id: 'viajes',
+            description: 'Nafta ruta',
+            planned_item_id: 'p_costa',
+          },
+          {
+            type: 'expense',
+            amount: 10000,
+            currency: 'ARS',
+            account_id: 'wallet_ars',
+            category_id: 'viajes',
+            description: 'Tipo incompatible',
+            planned_item_id: 'p_aguinaldo',
+          },
+          {
+            type: 'expense',
+            amount: 12000,
+            currency: 'ARS',
+            account_id: 'wallet_ars',
+            category_id: 'viajes',
+            description: 'Plan cerrado',
+            planned_item_id: 'p_closed',
+          },
+        ],
+      },
+      {
+        accounts: baseAccounts,
+        categories: cats,
+        plannedItems: activePlans,
+        today: '2026-12-06',
+      }
+    );
+
+    expect(res.transactions[0].planned_item_id).toBe('p_costa');
+    expect(res.transactions[1].planned_item_id).toBeNull();
+    expect(res.transactions[2].planned_item_id).toBeNull();
+  });
+
+  it('rolls up plan-linked liquid & card-paid expenses into the Plan category in by_category while preserving raw breakdown in by_category_raw', () => {
+    const cats: Category[] = [
+      { id: 'viajes', name: 'Viajes / Vacaciones', icon: '✈️', type: 'expense', color: '#38BDF8' },
+      { id: 'auto', name: 'Auto', icon: '🚗', type: 'expense', color: '#A855F7' },
+      { id: 'salidas_social', name: 'Salidas / Social', icon: '🥂', type: 'expense', color: '#84CC16' },
+      { id: 'compras', name: 'Compras', icon: '🛍️', type: 'expense', color: '#0EA5E9' },
+      { id: 'otros', name: 'Otros', icon: '📦', type: 'both', color: '#9E9E9E' },
+    ];
+
+    const plans: PlannedItem[] = [
+      // Completed plan with category_id = 'viajes' MUST still roll up historically!
+      makePlanned({
+        id: 'p_trip',
+        name: 'Finde costa',
+        type: 'expense',
+        amount: 300000,
+        target_month: '2026-12',
+        category_id: 'viajes',
+        status: 'completed',
+      }),
+      // Plan with category_id = null MUST keep each transaction's own category
+      makePlanned({
+        id: 'p_uncat',
+        name: 'Varios hogar',
+        type: 'expense',
+        amount: 50000,
+        target_month: '2026-12',
+        category_id: null,
+      }),
+    ];
+
+    const txs: Transaction[] = [
+      // Regular non-plan auto expense in Dec
+      makeTx({
+        id: 'reg_auto',
+        type: 'expense',
+        amount: 20000,
+        account_id: 'wallet_ars',
+        category_id: 'auto',
+        description: 'Lavado auto',
+        occurred_at: '2026-12-03',
+      }),
+      // Trip liquid expense (auto) linked to p_trip -> rolls up to viajes
+      makeTx({
+        id: 'trip_nafta',
+        type: 'expense',
+        amount: 171000,
+        account_id: 'wallet_ars',
+        category_id: 'auto',
+        description: 'Nafta ruta',
+        occurred_at: '2026-12-08',
+        planned_item_id: 'p_trip',
+      }),
+      // Trip card expense (salidas_social) in Nov paid in Dec statement -> rolls up to viajes in cash mode!
+      makeTx({
+        id: 'trip_cena_tc',
+        type: 'expense',
+        amount: 142000,
+        account_id: 'card_ars',
+        category_id: 'salidas_social',
+        description: 'Salidas a comer',
+        occurred_at: '2026-11-20',
+        statement_month: '2026-12',
+        planned_item_id: 'p_trip',
+      }),
+      makeTx({
+        id: 'pay_dec_stmt',
+        type: 'transfer',
+        amount: 142000,
+        account_id: 'wallet_ars',
+        to_account_id: 'card_ars',
+        description: 'Pago resumen Dic',
+        occurred_at: '2026-12-09',
+        statement_month: '2026-12',
+      }),
+      // Expense linked to plan WITHOUT category_id -> stays in compras
+      makeTx({
+        id: 'uncat_plan_tx',
+        type: 'expense',
+        amount: 38000,
+        account_id: 'wallet_ars',
+        category_id: 'compras',
+        description: 'Herramienta',
+        occurred_at: '2026-12-08',
+        planned_item_id: 'p_uncat',
+      }),
+    ];
+
+    const summary = computePeriodMetrics(baseAccounts, txs, cats, [], {
+      from: '2026-12-01',
+      to: '2026-12-31',
+      basis: 'cash',
+      statementMonth: '2026-12',
+      plannedItems: plans,
+      today: '2026-12-10',
+    });
+
+    // Rolled-up default: viajes = 171k + 142k = 313k; compras = 38k; auto = 20k (regular only!)
+    expect(summary.by_category.map((c) => [c.category_id, c.total])).toEqual([
+      ['viajes', 313000],
+      ['compras', 38000],
+      ['auto', 20000],
+    ]);
+
+    // Raw internal breakdown preserved for toggle
+    expect(summary.by_category_raw?.map((c) => [c.category_id, c.total])).toEqual([
+      ['auto', 191000],
+      ['salidas_social', 142000],
+      ['compras', 38000],
+    ]);
+
+    // Card-paid statement item carries planned_item_id for cross-filtering
+    expect(summary.paid_statement_items).toHaveLength(1);
+    expect(summary.paid_statement_items[0].planned_item_id).toBe('p_trip');
+    expect(summary.paid_statement_items[0].category_id).toBe('salidas_social');
+  });
+
+  it('does not flag foreign-currency plan as over-budget when FX rate is missing (backend + web parity)', () => {
+    const usdPlan = makePlanned({
+      id: 'p_usd_trip',
+      name: 'Viaje exterior',
+      type: 'expense',
+      amount: 500,
+      currency: 'USD',
+      target_month: '2026-12',
+    });
+
+    const ctx: PlannerContext = {
+      upcoming_card_statements: [],
+      posted_current_month_recurring_ids: [],
+      planned_linked_totals: {
+        p_usd_trip: { ars: 150000, usd: 0, brl: 0, count: 1 },
+      },
+    };
+
+    const opts = {
+      today: '2026-12-08',
+      horizonMonths: 3 as const,
+      selectedAccountIds: ['wallet_ars'],
+      fx: {
+        usd_to_ars: null,
+        brl_to_ars: null,
+        usd_source: 'mep' as const,
+        usd_manual_rate: null,
+        brl_manual_rate: null,
+        source_label: 'Sin cotización',
+        updated_at: null,
+        is_fallback: false,
+      },
+    };
+
+    const accountsWithBal = computeAccountBalances(baseAccounts, []);
+    const be = computeLiquidityPlan(accountsWithBal, [], [usdPlan], ctx, opts);
+    const fe = webComputeLiquidityPlan(accountsWithBal, [], [usdPlan], ctx, opts);
+
+    expect(be.planned_evaluations).toHaveLength(1);
+    expect(be.planned_evaluations[0].missing_fx).toBe(true);
+    expect(be.planned_evaluations[0].is_over_budget).toBe(false);
+    expect(be.planned_evaluations[0].over_budget_ars).toBe(0);
+    expect(be.planned_evaluations[0].progress_pct).toBeNull();
+    expect(fe.planned_evaluations[0]).toEqual(be.planned_evaluations[0]);
   });
 });

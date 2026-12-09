@@ -5,6 +5,9 @@ import type { CategoryBreakdown, FxSnapshot } from '../types';
 
 interface Props {
   data: CategoryBreakdown[];
+  rawData?: CategoryBreakdown[];
+  groupByPlan?: boolean;
+  onToggleGroupByPlan?: (next: boolean) => void;
   selectedCategory: string;
   onSelectCategory: (categoryId: string) => void;
   fx?: FxSnapshot | null;
@@ -43,6 +46,9 @@ function CustomCategoryTooltip({ active, payload }: CustomTooltipProps) {
 
 export function CategoryChart({
   data,
+  rawData,
+  groupByPlan = true,
+  onToggleGroupByPlan,
   selectedCategory,
   onSelectCategory,
   fx,
@@ -50,12 +56,17 @@ export function CategoryChart({
   onOpenFxSettings,
 }: Props) {
   const [showAll, setShowAll] = useState(false);
-  const totalSpent = data.reduce((sum, item) => sum + item.total, 0);
+  const hasPlanRollup = Boolean(rawData && rawData.length > 0);
+  const activeData = hasPlanRollup && !groupByPlan ? rawData! : data;
+  const totalSpent = activeData.reduce((sum, item) => sum + item.total, 0);
   const selectedItem = selectedCategory
-    ? data.find((item) => item.category_id === selectedCategory) ?? null
+    ? activeData.find((item) => item.category_id === selectedCategory) ?? null
     : null;
 
-  const baseList = showAll || data.length <= COLLAPSED_LIMIT ? data : data.slice(0, COLLAPSED_LIMIT);
+  const baseList =
+    showAll || activeData.length <= COLLAPSED_LIMIT
+      ? activeData
+      : activeData.slice(0, COLLAPSED_LIMIT);
   const visibleList =
     selectedItem && !baseList.some((item) => item.category_id === selectedItem.category_id)
       ? [...baseList, selectedItem]
@@ -85,6 +96,25 @@ export function CategoryChart({
                 + FX {fx.source_label}
               </span>
             ))}
+          {hasPlanRollup && onToggleGroupByPlan && (
+            <button
+              type="button"
+              aria-pressed={groupByPlan}
+              onClick={() => onToggleGroupByPlan(!groupByPlan)}
+              title={
+                groupByPlan
+                  ? 'Agrupando gastos de planes en la categoría del plan · Tocá para ver rubros internos'
+                  : 'Mostrando rubros internos de cada movimiento · Tocá para agrupar por categoría del plan'
+              }
+              className={`rounded-md border px-2 py-0.5 text-xs font-medium transition ${
+                groupByPlan
+                  ? 'border-[var(--filter-border)] bg-[var(--filter-surface)] text-[var(--filter-ink)]'
+                  : 'border-white/12 bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:border-white/25 hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {groupByPlan ? 'Planes agrupados' : 'Rubro interno'}
+            </button>
+          )}
         </div>
         {selectedCategory && (
           <button
@@ -97,7 +127,7 @@ export function CategoryChart({
         )}
       </div>
 
-      {data.length === 0 ? (
+      {activeData.length === 0 ? (
         <div className="flex h-60 items-center justify-center text-sm text-[var(--text-muted)]">
           Sin gastos registrados en este período.
         </div>
@@ -107,7 +137,7 @@ export function CategoryChart({
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
-                  data={data}
+                  data={activeData}
                   dataKey="total"
                   nameKey="name"
                   innerRadius={56}
@@ -123,7 +153,7 @@ export function CategoryChart({
                     }
                   }}
                 >
-                  {data.map((entry) => {
+                  {activeData.map((entry) => {
                     const active = !selectedCategory || selectedCategory === entry.category_id;
                     return (
                       <Cell
@@ -187,13 +217,13 @@ export function CategoryChart({
                 </button>
               );
             })}
-            {data.length > COLLAPSED_LIMIT && (
+            {activeData.length > COLLAPSED_LIMIT && (
               <button
                 type="button"
                 onClick={() => setShowAll((prev) => !prev)}
                 className="mt-1 inline-flex min-h-[34px] w-full items-center justify-center rounded-lg border border-white/8 bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]"
               >
-                {showAll ? 'Ver menos' : `Ver todas (${data.length})`}
+                {showAll ? 'Ver menos' : `Ver todas (${activeData.length})`}
               </button>
             )}
           </div>
