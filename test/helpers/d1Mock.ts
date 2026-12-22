@@ -32,6 +32,7 @@ export function createTestD1(): { db: D1Database; close: () => void } {
     '0003_cards_closing_and_fx.sql',
     '0004_app_settings.sql',
     '0005_liquidity_planner.sql',
+    '0006_planned_commitments.sql',
   ];
   for (const file of migrationFiles) {
     const sql = readFileSync(resolve('migrations', file), 'utf8');

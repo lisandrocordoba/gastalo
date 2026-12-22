@@ -870,15 +870,27 @@ export async function answerFinancialQuery(
 - Diferencia reservas vs próximo mes: ${formatCurrency(params.projection.next_month_coverage_delta, baseCurrency)}
 ${projMonths
   .map((m) => {
+    const onePayPart =
+      m.card_one_pay_total_amount > 0
+        ? `1 pago TC ${formatCurrency(m.card_one_pay_total_amount, baseCurrency)}, `
+        : '';
+    const totalUsd =
+      m.card_one_pay_usd_total_amount +
+      m.installments_usd_total_amount +
+      m.recurring_usd_total_amount;
+    const totalBrl =
+      m.card_one_pay_brl_total_amount +
+      m.installments_brl_total_amount +
+      m.recurring_brl_total_amount;
     const usdPart =
-      m.recurring_usd_total_amount > 0
-        ? `, Fijos USD ${formatCurrency(m.recurring_usd_total_amount, 'USD')}`
+      totalUsd > 0
+        ? `, USD ${formatCurrency(totalUsd, 'USD')}`
         : '';
     const brlPart =
-      m.recurring_brl_total_amount > 0
-        ? `, Fijos BRL ${formatCurrency(m.recurring_brl_total_amount, 'BRL')}`
+      totalBrl > 0
+        ? `, BRL ${formatCurrency(totalBrl, 'BRL')}`
         : '';
-    return `- ${m.month}: Total comprometido ${formatCurrency(m.total_committed, baseCurrency)} (Cuotas ${formatCurrency(m.installments_total_amount, baseCurrency)}, Fijos ${formatCurrency(m.recurring_total_amount, baseCurrency)}${usdPart}${brlPart})`;
+    return `- ${m.month}: Total comprometido ${formatCurrency(m.total_committed, baseCurrency)} (${onePayPart}Cuotas ${formatCurrency(m.installments_total_amount, baseCurrency)}, Fijos ${formatCurrency(m.recurring_total_amount, baseCurrency)}${usdPart}${brlPart})`;
   })
   .join('\n')}`
       : '';

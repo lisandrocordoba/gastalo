@@ -10,6 +10,7 @@ import {
   computeSavingsBalance,
   createAccount,
   createCategory,
+  createPlannedCommitment,
   createPlannedItem,
   createRecurringItem,
   createSharedPurchase,
@@ -17,14 +18,17 @@ import {
   createTransaction,
   deleteAccount,
   deleteCategory,
+  deletePlannedCommitment,
   deletePlannedItem,
   deleteRecurringItem,
   deleteTag,
   deleteTransaction,
   effectiveTransactionDate,
   getFutureProjection,
+  getPlannerSettings,
   listAccountsWithBalances,
   listCategories,
+  listPlannedCommitments,
   listPlannedItems,
   listRecurringItems,
   listTags,
@@ -32,10 +36,13 @@ import {
   listTransactionsForPlannedItem,
   loadBootstrapSnapshot,
   payCardStatement,
+  realizePlannedCommitment,
   realizePlannedItem,
   reconcileAccountBalance,
+  savePlannerSettings,
   updateAccount,
   updateCategory,
+  updatePlannedCommitment,
   updatePlannedItem,
   updateRecurringItem,
   updateTag,
@@ -58,8 +65,11 @@ import {
   type Env,
   type FxSettingsPatch,
   type PayStatementInput,
+  type PlannedCommitmentInput,
+  type PlannedCommitmentPatch,
   type PlannedItemInput,
   type PlannedItemPatch,
+  type PlannerSettings,
   type RealizePlannedItemInput,
   type RecurringItemInput,
   type SharedPurchaseInput,
@@ -266,7 +276,8 @@ app.get('/api/bootstrap', async (c) => {
     reservas,
     nextMonth,
     3,
-    fxRates
+    fxRates,
+    snapshot.accounts
   );
   const plannerContext = computePlannerContext({
     accounts: snapshot.accounts,
@@ -274,8 +285,12 @@ app.get('/api/bootstrap', async (c) => {
     transactions: snapshot.transactions,
     recurringItems: snapshot.recurringItems,
     plannedItems: snapshot.plannedItems,
+    plannedCommitments: snapshot.plannedCommitments,
     plannedLinkedRows: snapshot.plannedLinkedRows,
     currentMonthLiquidTxs: snapshot.currentMonthLiquidTxs,
+    variableLivingWindowTxs: snapshot.variableLivingWindowTxs,
+    thirdPartyPendingArs: snapshot.thirdParty.total_pending,
+    fxRates,
     today,
   });
 
@@ -298,6 +313,7 @@ app.get('/api/bootstrap', async (c) => {
     recurringItems: snapshot.recurringItems,
     plannedItems: snapshot.plannedItems,
     plannerContext,
+    plannerSettings: snapshot.plannerSettings,
     projection,
     cardStatements: summary.card_statements,
     overdueStatements: summary.overdue_card_alerts,
@@ -1073,6 +1089,93 @@ app.post('/api/planned/:id/realize', async (c) => {
     return c.json({ error: 'Ítem planeado no encontrado' }, 404);
   }
   return c.json(result, 201);
+});
+
+app.get('/api/planned/:id/commitments', async (c) => {
+  const id = c.req.param('id');
+  const commitments = await listPlannedCommitments(c.env.DB, id);
+  return c.json({ commitments });
+});
+
+app.post('/api/planned/:id/commitments', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json<Partial<PlannedCommitmentInput>>();
+  if (
+    typeof body.label !== 'string' ||
+    !body.label.trim() ||
+    typeof body.amount !== 'number' ||
+    !Number.isFinite(body.amount) ||
+    body.amount <= 0 ||
+    typeof body.due_date !== 'string' ||
+    !isValidIsoDate(body.due_date.trim())
+  ) {
+    return c.json({ error: 'Datos inválidos para pago agendado' }, 400);
+  }
+  const commitment = await createPlannedCommitment(c.env.DB, id, {
+    label: body.label.trim(),
+    amount: body.amount,
+    currency: body.currency,
+    due_date: body.due_date.trim(),
+  });
+  if (!commitment) {
+    return c.json({ error: 'Ítem planeado no encontrado' }, 404);
+  }
+  return c.json({ commitment }, 201);
+});
+
+app.patch('/api/planned/:id/commitments/:commitmentId', async (c) => {
+  const id = c.req.param('id');
+  const commitmentId = c.req.param('commitmentId');
+  const body = await c.req.json<PlannedCommitmentPatch>();
+  const updated = await updatePlannedCommitment(c.env.DB, id, commitmentId, body);
+  if (!updated) {
+    return c.json({ error: 'Pago agendado no encontrado' }, 404);
+  }
+  return c.json({ commitment: updated });
+});
+
+app.delete('/api/planned/:id/commitments/:commitmentId', async (c) => {
+  const id = c.req.param('id');
+  const commitmentId = c.req.param('commitmentId');
+  const ok = await deletePlannedCommitment(c.env.DB, id, commitmentId);
+  if (!ok) {
+    return c.json({ error: 'Pago agendado no encontrado' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+app.post('/api/planned/:id/commitments/:commitmentId/realize', async (c) => {
+  const id = c.req.param('id');
+  const commitmentId = c.req.param('commitmentId');
+  let body: RealizePlannedItemInput = {};
+  const contentLength = c.req.header('content-length');
+  if (contentLength !== '0') {
+    try {
+      const parsed = await c.req.json<RealizePlannedItemInput>();
+      if (parsed && typeof parsed === 'object') {
+        body = parsed;
+      }
+    } catch {
+      body = {};
+    }
+  }
+  const tz = c.env.TIMEZONE || 'America/Argentina/Buenos_Aires';
+  const result = await realizePlannedCommitment(c.env.DB, id, commitmentId, body, tz);
+  if (!result) {
+    return c.json({ error: 'Pago agendado no encontrado' }, 404);
+  }
+  return c.json(result, 201);
+});
+
+app.get('/api/settings/planner', async (c) => {
+  const plannerSettings = await getPlannerSettings(c.env.DB);
+  return c.json({ plannerSettings });
+});
+
+app.put('/api/settings/planner', async (c) => {
+  const body = await c.req.json<Partial<PlannerSettings>>();
+  const plannerSettings = await savePlannerSettings(c.env.DB, body);
+  return c.json({ plannerSettings });
 });
 
 app.get('/api/settings/fx', async (c) => {

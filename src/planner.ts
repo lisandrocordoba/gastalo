@@ -2,14 +2,18 @@ import type {
   Account,
   AccountWithBalance,
   FxRatesInput,
+  LiquidityMonthlyGroup,
   LiquidityPlanOptions,
   LiquidityPlanResult,
   LiquidityTimelineEvent,
+  PlannedCommitment,
   PlannedItem,
   PlannedItemEvaluation,
   PlannedLinkedTotals,
+  PlannerCardStatementBreakdownItem,
   PlannerCardStatementEntry,
   PlannerContext,
+  PlannerRecurringMatchInfo,
   RecurringItem,
   SupportedCurrency,
   Transaction,
@@ -73,6 +77,7 @@ export interface PlannedLinkedRow {
 }
 
 export interface CurrentMonthLiquidTxRow {
+  id?: string;
   account_id: string;
   type: 'expense' | 'income';
   amount: number;
@@ -82,33 +87,55 @@ export interface CurrentMonthLiquidTxRow {
   occurred_at: string;
 }
 
-function matchLiquidRecurringInMonth(
+export interface VariableLivingTxRow {
+  ym: string;
+  account_id: string;
+  amount: number;
+  currency: string;
+  description: string;
+  category_id: string | null;
+}
+
+function matchesRecurringSignature(
+  item: RecurringItem,
+  tx: {
+    account_id: string;
+    currency: string;
+    amount: number;
+    description: string;
+    category_id: string | null;
+  }
+): boolean {
+  if (tx.account_id !== item.account_id) return false;
+  if (tx.currency !== item.currency) return false;
+  const needle = normalizeTextForMatch(item.name);
+  if (needle.length > 0) {
+    const descNorm = normalizeTextForMatch(tx.description);
+    const tokenRegex = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(needle)}(?:$|[^a-z0-9])`);
+    if (descNorm === needle || tokenRegex.test(descNorm)) {
+      return true;
+    }
+  }
+  if (item.category_id && tx.category_id === item.category_id) {
+    const tolerance = Math.max(0.01, item.amount * 0.05);
+    if (Math.abs(tx.amount - item.amount) <= tolerance) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findMatchingLiquidRecurringTx(
   item: RecurringItem,
   txs: CurrentMonthLiquidTxRow[]
-): boolean {
-  const needle = normalizeTextForMatch(item.name);
-  const tokenRegex =
-    needle.length > 0
-      ? new RegExp(`(?:^|[^a-z0-9])${escapeRegex(needle)}(?:$|[^a-z0-9])`)
-      : null;
-
-  return txs.some((tx) => {
-    if (tx.account_id !== item.account_id || tx.type !== item.type) return false;
-    if (tx.currency !== item.currency) return false;
-    if (needle.length > 0) {
-      const descNorm = normalizeTextForMatch(tx.description);
-      if (descNorm === needle || (tokenRegex && tokenRegex.test(descNorm))) {
-        return true;
-      }
+): CurrentMonthLiquidTxRow | null {
+  for (const tx of txs) {
+    if (tx.type !== item.type) continue;
+    if (matchesRecurringSignature(item, tx)) {
+      return tx;
     }
-    if (item.category_id && tx.category_id === item.category_id) {
-      const tolerance = Math.max(0.01, item.amount * 0.05);
-      if (Math.abs(tx.amount - item.amount) <= tolerance) {
-        return true;
-      }
-    }
-    return false;
-  });
+  }
+  return null;
 }
 
 export function computePlannerContext(params: {
@@ -117,8 +144,12 @@ export function computePlannerContext(params: {
   transactions: Transaction[];
   recurringItems: RecurringItem[];
   plannedItems: PlannedItem[];
+  plannedCommitments?: PlannedCommitment[];
   plannedLinkedRows?: PlannedLinkedRow[];
   currentMonthLiquidTxs?: CurrentMonthLiquidTxRow[];
+  variableLivingWindowTxs?: VariableLivingTxRow[];
+  thirdPartyPendingArs?: number;
+  fxRates?: FxRatesInput | null;
   today: string;
 }): PlannerContext {
   const { accounts, accountsWithBalances, transactions, recurringItems, plannedItems, today } = params;
@@ -188,8 +219,59 @@ export function computePlannerContext(params: {
 
         const dueDate = stmt.due_date ?? getMonthDateRange(month).end;
         const isOverdue = stmt.is_overdue || (stmt.remaining_due > 0.01 && today > dueDate);
-        const onePayCount = stmt.items.filter((i) => i.installments_total <= 1).length;
-        const installmentCount = stmt.items.filter((i) => i.installments_total >= 2).length;
+        const onePayItems = stmt.items.filter((i) => i.installments_total <= 1);
+        const installmentItems = stmt.items.filter((i) => i.installments_total >= 2);
+        const onePayCount = onePayItems.length;
+        const installmentCount = installmentItems.length;
+
+        const breakdown: PlannerCardStatementBreakdownItem[] = [
+          ...onePayItems
+            .slice()
+            .sort(
+              (a, b) =>
+                b.installment_amount - a.installment_amount ||
+                a.description.localeCompare(b.description)
+            )
+            .map(
+              (item): PlannerCardStatementBreakdownItem => ({
+                kind: 'one_pay',
+                label: item.description,
+                amount: round2(item.installment_amount),
+                ...(item.type === 'third_party'
+                  ? { is_third_party: true, third_party_name: item.third_party_name }
+                  : {}),
+              })
+            ),
+          ...installmentItems
+            .slice()
+            .sort(
+              (a, b) =>
+                b.installment_amount - a.installment_amount ||
+                a.description.localeCompare(b.description)
+            )
+            .map(
+              (item): PlannerCardStatementBreakdownItem => ({
+                kind: 'installment',
+                label: item.description,
+                amount: round2(item.installment_amount),
+                installment_number: item.installment_number,
+                installments_total: item.installments_total,
+                ...(item.type === 'third_party'
+                  ? { is_third_party: true, third_party_name: item.third_party_name }
+                  : {}),
+              })
+            ),
+          ...unpostedRecurring
+            .slice()
+            .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name))
+            .map(
+              (rec): PlannerCardStatementBreakdownItem => ({
+                kind: 'recurring',
+                label: rec.name,
+                amount: round2(rec.amount),
+              })
+            ),
+        ];
 
         const previewSet = new Set<string>();
         for (const item of stmt.items) {
@@ -218,6 +300,7 @@ export function computePlannerContext(params: {
           installment_count: installmentCount,
           unposted_recurring_count: unpostedRecurring.length,
           items_preview: Array.from(previewSet),
+          breakdown,
         });
       }
     }
@@ -230,15 +313,18 @@ export function computePlannerContext(params: {
       a.account_name.localeCompare(b.account_name)
   );
 
+  // Cash-flow deduplication runs strictly on occurred_at (never budget_month) and ignores plan-linked txs
   const liquidTxs: CurrentMonthLiquidTxRow[] =
     params.currentMonthLiquidTxs ??
     transactions
       .filter((tx) => {
         if (tx.type !== 'expense' && tx.type !== 'income') return false;
         if (cardMap.has(tx.account_id)) return false;
-        return tx.occurred_at.slice(0, 7) === currentMonth || tx.budget_month === currentMonth;
+        if (tx.planned_item_id) return false;
+        return tx.occurred_at.slice(0, 7) === currentMonth;
       })
       .map((tx) => ({
+        id: tx.id,
         account_id: tx.account_id,
         type: tx.type as 'expense' | 'income',
         amount: tx.amount,
@@ -249,14 +335,89 @@ export function computePlannerContext(params: {
       }));
 
   const postedCurrentMonthRecurringIds: string[] = [];
+  const matchedCurrentMonthRecurring: PlannerRecurringMatchInfo[] = [];
   for (const item of recurringItems) {
     if (item.active !== 1 || cardMap.has(item.account_id)) continue;
     const itemStart = normalizeMonth(item.start_month);
     if (itemStart && currentMonth < itemStart) continue;
-    if (matchLiquidRecurringInMonth(item, liquidTxs)) {
+    const matched = findMatchingLiquidRecurringTx(item, liquidTxs);
+    if (matched) {
       postedCurrentMonthRecurringIds.push(item.id);
+      matchedCurrentMonthRecurring.push({
+        recurring_id: item.id,
+        matched_tx_id: matched.id ?? '',
+        matched_description: matched.description,
+        matched_occurred_at: matched.occurred_at,
+        matched_amount: matched.amount,
+        matched_currency: matched.currency,
+      });
     }
   }
+
+  // Variable living expenses suggestion (last 3 completed months) + current month already spent
+  const priorMonths = [
+    addMonths(currentMonth, -3),
+    addMonths(currentMonth, -2),
+    addMonths(currentMonth, -1),
+  ];
+  const priorMonthSet = new Set(priorMonths);
+  const windowStartYm = priorMonths[0];
+
+  const livingTxs: VariableLivingTxRow[] =
+    params.variableLivingWindowTxs ??
+    transactions
+      .filter((tx) => {
+        if (tx.type !== 'expense') return false;
+        if (tx.planned_item_id) return false;
+        if (tx.installments_total && tx.installments_total >= 2) return false;
+        const ym = tx.occurred_at.slice(0, 7);
+        return ym >= windowStartYm && ym <= currentMonth;
+      })
+      .map((tx) => ({
+        ym: tx.occurred_at.slice(0, 7),
+        account_id: tx.account_id,
+        amount: tx.amount,
+        currency: tx.currency,
+        description: tx.description,
+        category_id: tx.category_id,
+      }));
+
+  const activeExpenseRecurrings = recurringItems.filter(
+    (r) => r.active === 1 && r.type !== 'income'
+  );
+  const usdRate = normalizePositiveRate(params.fxRates?.usd_to_ars);
+  const brlRate = normalizePositiveRate(params.fxRates?.brl_to_ars);
+
+  const toArsForLiving = (amount: number, currency: string): number => {
+    const cur = (currency || 'ARS').toUpperCase();
+    if (cur === 'ARS') return round2(amount);
+    if (cur === 'USD' && usdRate !== null) return round2(amount * usdRate);
+    if (cur === 'BRL' && brlRate !== null) return round2(amount * brlRate);
+    return 0;
+  };
+
+  const priorMonthTotals = new Map<string, number>();
+  let currentMonthVariableSpentArs = 0;
+
+  for (const tx of livingTxs) {
+    const isRecurring = activeExpenseRecurrings.some((rec) => matchesRecurringSignature(rec, tx));
+    if (isRecurring) continue;
+    const ars = toArsForLiving(tx.amount, tx.currency);
+    if (ars <= 0) continue;
+    if (tx.ym === currentMonth) {
+      currentMonthVariableSpentArs = round2(currentMonthVariableSpentArs + ars);
+    } else if (priorMonthSet.has(tx.ym)) {
+      priorMonthTotals.set(tx.ym, round2((priorMonthTotals.get(tx.ym) ?? 0) + ars));
+    }
+  }
+
+  const nonZeroPriorTotals = Array.from(priorMonthTotals.values()).filter((v) => v > 0);
+  const rawAvg =
+    nonZeroPriorTotals.length > 0
+      ? nonZeroPriorTotals.reduce((s, v) => s + v, 0) / nonZeroPriorTotals.length
+      : 0;
+  const suggestedLivingEstimateArs =
+    rawAvg >= 1000 ? Math.round(rawAvg / 1000) * 1000 : round2(rawAvg);
 
   const plannedLinkedTotals: Record<string, PlannedLinkedTotals> = {};
   if (params.plannedLinkedRows) {
@@ -294,7 +455,13 @@ export function computePlannerContext(params: {
   return {
     upcoming_card_statements: upcomingCardStatements,
     posted_current_month_recurring_ids: postedCurrentMonthRecurringIds,
+    matched_current_month_recurring: matchedCurrentMonthRecurring,
     planned_linked_totals: plannedLinkedTotals,
+    planned_commitments: params.plannedCommitments ?? [],
+    suggested_living_estimate_ars: suggestedLivingEstimateArs,
+    suggested_living_months_count: nonZeroPriorTotals.length,
+    current_month_variable_spent_ars: currentMonthVariableSpentArs,
+    third_party_pending_ars: round2(params.thirdPartyPendingArs ?? 0),
   };
 }
 
@@ -364,12 +531,15 @@ export function computeLiquidityPlan(
   );
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
   const postedCurrentSet = new Set(plannerContext.posted_current_month_recurring_ids);
+  const excludedRecurringSet = new Set(options.excludedRecurringIds ?? []);
+  const includedPastIncomeSet = new Set(options.includedPastIncomeRecurringIds ?? []);
   const includeRecurringIncomes = options.includeRecurringIncomes ?? true;
 
   const rawEvents: InternalTimelineEvent[] = [];
   let cardStatementsTotalArs = 0;
   let beyondHorizonCardArs = 0;
   let beyondHorizonCardCount = 0;
+  let currentMonthOutflowsArs = 0;
 
   for (const stmt of plannerContext.upcoming_card_statements) {
     const rawOutflow = round2(stmt.remaining_due + stmt.unposted_recurring_total);
@@ -385,6 +555,9 @@ export function computeLiquidityPlan(
     }
 
     cardStatementsTotalArs = round2(cardStatementsTotalArs + conv.ars);
+    if (stmt.statement_month <= currentMonth) {
+      currentMonthOutflowsArs = round2(currentMonthOutflowsArs + conv.ars);
+    }
 
     const detailParts: string[] = [];
     if (stmt.one_pay_count > 0) {
@@ -408,7 +581,7 @@ export function computeLiquidityPlan(
     rawEvents.push({
       id: `card:${stmt.account_id}:${stmt.statement_month}`,
       date: stmt.due_date,
-      month: stmt.statement_month,
+      month: sortDate.slice(0, 7),
       kind: 'card_statement',
       label: `Resumen ${stmt.account_name}`,
       subtitle: detailParts.length > 0 ? detailParts.join(' · ') : `Resumen ${stmt.statement_month}`,
@@ -417,6 +590,8 @@ export function computeLiquidityPlan(
       amount_ars: -conv.ars,
       is_overdue: stmt.is_overdue,
       is_undated: false,
+      is_past_due: stmt.is_overdue,
+      original_date: stmt.is_overdue ? stmt.due_date : undefined,
       source_id: stmt.account_id,
       sort_date: sortDate,
       sort_priority: stmt.is_overdue ? 0 : 1,
@@ -440,36 +615,58 @@ export function computeLiquidityPlan(
       const startMonth = normalizeMonth(rec.start_month);
       if (startMonth && month < startMonth) continue;
 
+      const isIncome = rec.type === 'income';
       let eventDate: string;
+      let sortDate: string;
       let isUndated = false;
+      let isPastDue = false;
+      let originalDate: string | undefined;
 
       if (isCurrentMonth) {
         if (postedCurrentSet.has(rec.id)) continue;
-        if (rec.day_of_month === null || rec.day_of_month === undefined) continue;
-        const resolved = resolveDayInMonth(month, rec.day_of_month);
-        if (resolved < today) continue;
-        eventDate = resolved;
+        if (excludedRecurringSet.has(rec.id)) continue;
+        if (rec.day_of_month !== null && rec.day_of_month !== undefined) {
+          const resolved = resolveDayInMonth(month, rec.day_of_month);
+          if (resolved < today) {
+            if (isIncome && !includedPastIncomeSet.has(rec.id)) continue;
+            eventDate = resolved;
+            sortDate = today;
+            isPastDue = true;
+            originalDate = resolved;
+          } else {
+            eventDate = resolved;
+            sortDate = resolved;
+          }
+        } else {
+          isUndated = true;
+          eventDate = isIncome ? monthRange.end : today;
+          sortDate = eventDate;
+        }
       } else if (rec.day_of_month !== null && rec.day_of_month !== undefined) {
         eventDate = resolveDayInMonth(month, rec.day_of_month);
+        sortDate = eventDate;
       } else {
         isUndated = true;
-        eventDate = rec.type === 'income' ? monthRange.end : monthRange.start;
+        eventDate = isIncome ? monthRange.end : monthRange.start;
+        sortDate = eventDate;
       }
 
       const conv = convertToArs(rec.amount, rec.currency);
       const acc = accountMap.get(rec.account_id);
-      const isIncome = rec.type === 'income';
 
       if (isIncome) {
         recurringIncomesTotalArs = round2(recurringIncomesTotalArs + conv.ars);
       } else {
         recurringExpensesTotalArs = round2(recurringExpensesTotalArs + conv.ars);
+        if (isCurrentMonth) {
+          currentMonthOutflowsArs = round2(currentMonthOutflowsArs + conv.ars);
+        }
       }
 
       rawEvents.push({
         id: `rec:${rec.id}:${month}`,
         date: eventDate,
-        month,
+        month: sortDate.slice(0, 7),
         kind: isIncome ? 'recurring_income' : 'recurring_expense',
         label: rec.name,
         subtitle: `${isIncome ? 'Ingreso fijo' : 'Gasto fijo'}${acc ? ` · ${acc.name}` : ''}`,
@@ -478,22 +675,39 @@ export function computeLiquidityPlan(
         amount_ars: isIncome ? conv.ars : -conv.ars,
         is_overdue: false,
         is_undated: isUndated,
+        is_past_due: isPastDue,
+        original_date: originalDate,
         source_id: rec.id,
-        sort_date: eventDate,
+        sort_date: sortDate,
         sort_priority: isIncome ? 4 : 2,
       });
     }
   }
 
+  const commitmentsByPlan = new Map<string, PlannedCommitment[]>();
+  for (const c of plannerContext.planned_commitments ?? []) {
+    const list = commitmentsByPlan.get(c.planned_item_id) ?? [];
+    list.push(c);
+    commitmentsByPlan.set(c.planned_item_id, list);
+  }
+
   let plannedExpensesRemainingArs = 0;
   let plannedIncomesTotalArs = 0;
   let beyondHorizonPlannedCount = 0;
+  let beyondHorizonPlannedArs = 0;
   const plannedEvaluations: PlannedItemEvaluation[] = [];
 
   for (const item of plannedItems) {
-    const inHorizon = item.target_month <= horizonEndMonth;
-    const isActiveInHorizon = item.status === 'planned' && item.enabled === 1 && inHorizon;
-    const conv = convertToArs(item.amount, item.currency, isActiveInHorizon);
+    const itemCommitments = commitmentsByPlan.get(item.id) ?? [];
+    const pendingCommitments = itemCommitments.filter((c) => c.status === 'pending');
+    const isActivePlan = item.status === 'planned' && item.enabled === 1;
+
+    const hasPendingCommitmentInHorizon = pendingCommitments.some(
+      (c) => c.due_date.slice(0, 7) <= horizonEndMonth
+    );
+    const baseInHorizon = item.target_month <= horizonEndMonth;
+    const inHorizon = baseInHorizon || hasPendingCommitmentInHorizon;
+    const conv = convertToArs(item.amount, item.currency, isActivePlan && baseInHorizon);
 
     let linkedCount = 0;
     let linkedArs = 0;
@@ -502,13 +716,24 @@ export function computeLiquidityPlan(
     if (linked) {
       linkedCount = linked.count;
       const lArs = round2(linked.ars);
-      const lUsd = convertToArs(linked.usd, 'USD', isActiveInHorizon);
-      const lBrl = convertToArs(linked.brl, 'BRL', isActiveInHorizon);
+      const lUsd = convertToArs(linked.usd, 'USD', isActivePlan && inHorizon);
+      const lBrl = convertToArs(linked.brl, 'BRL', isActivePlan && inHorizon);
       linkedArs = round2(lArs + lUsd.ars + lBrl.ars);
       if (lUsd.missingFx || lBrl.missingFx) missingFx = true;
     }
 
+    let pendingCommitmentsArs = 0;
+    const evaluatedCommitments = pendingCommitments.map((c) => {
+      const cMonth = c.due_date.slice(0, 7);
+      const cInHorizon = cMonth <= horizonEndMonth;
+      const cConv = convertToArs(c.amount, c.currency, isActivePlan && cInHorizon);
+      if (cConv.missingFx) missingFx = true;
+      pendingCommitmentsArs = round2(pendingCommitmentsArs + cConv.ars);
+      return { commitment: c, cMonth, cInHorizon, cConv };
+    });
+
     const remainingArs = Math.max(0, round2(conv.ars - linkedArs));
+    const floatingRemainingArs = Math.max(0, round2(remainingArs - pendingCommitmentsArs));
     const overBudgetArs =
       item.type === 'expense' && !conv.missingFx && conv.ars > 0
         ? Math.max(0, round2(linkedArs - conv.ars))
@@ -525,6 +750,10 @@ export function computeLiquidityPlan(
       linked_count: linkedCount,
       linked_ars: linkedArs,
       remaining_ars: remainingArs,
+      pending_commitments_count: pendingCommitments.length,
+      pending_commitments_ars: pendingCommitmentsArs,
+      floating_remaining_ars: floatingRemainingArs,
+      commitments: itemCommitments,
       progress_pct: progressPct,
       is_over_budget: isOverBudget,
       over_budget_ars: overBudgetArs,
@@ -532,23 +761,79 @@ export function computeLiquidityPlan(
       missing_fx: missingFx,
     });
 
-    if (item.status !== 'planned' || item.enabled !== 1) continue;
+    if (!isActivePlan) continue;
 
-    if (!inHorizon) {
-      beyondHorizonPlannedCount += 1;
+    const isIncome = item.type === 'income';
+    let countedBeyondForThisPlan = false;
+
+    // 1. Scheduled pending commitments inside the plan
+    for (const { commitment: c, cMonth, cInHorizon, cConv } of evaluatedCommitments) {
+      if (!cInHorizon) {
+        beyondHorizonPlannedArs = round2(beyondHorizonPlannedArs + cConv.ars);
+        if (!countedBeyondForThisPlan) {
+          beyondHorizonPlannedCount += 1;
+          countedBeyondForThisPlan = true;
+        }
+        continue;
+      }
+
+      if (isIncome) {
+        plannedIncomesTotalArs = round2(plannedIncomesTotalArs + cConv.ars);
+      } else {
+        plannedExpensesRemainingArs = round2(plannedExpensesRemainingArs + cConv.ars);
+        if (cMonth <= currentMonth) {
+          currentMonthOutflowsArs = round2(currentMonthOutflowsArs + cConv.ars);
+        }
+      }
+
+      if (cConv.ars <= 0.01 && !cConv.missingFx) continue;
+
+      const isPastDue = c.due_date < today;
+      const sortDate = isPastDue ? today : c.due_date;
+
+      rawEvents.push({
+        id: `plan:${item.id}:c:${c.id}`,
+        date: c.due_date,
+        month: sortDate.slice(0, 7),
+        kind: 'planned_commitment',
+        label: `${item.name} · ${c.label}`,
+        subtitle: isIncome ? 'Cobro agendado del plan' : 'Pago agendado del plan',
+        amount_original: isIncome ? c.amount : -c.amount,
+        currency: c.currency,
+        amount_ars: isIncome ? cConv.ars : -cConv.ars,
+        is_overdue: false,
+        is_undated: false,
+        is_past_due: isPastDue,
+        original_date: isPastDue ? c.due_date : undefined,
+        source_id: item.id,
+        sort_date: sortDate,
+        sort_priority: isIncome ? 5 : 3,
+      });
+    }
+
+    // 2. Unscheduled floating remainder of the plan (falls on target_month / target_date)
+    const effectiveFloatingArs = floatingRemainingArs;
+    if (!baseInHorizon) {
+      if (effectiveFloatingArs > 0.01 || (pendingCommitments.length === 0 && !countedBeyondForThisPlan)) {
+        beyondHorizonPlannedArs = round2(beyondHorizonPlannedArs + effectiveFloatingArs);
+        if (!countedBeyondForThisPlan) {
+          beyondHorizonPlannedCount += 1;
+          countedBeyondForThisPlan = true;
+        }
+      }
       continue;
     }
 
-    const isIncome = item.type === 'income';
-    const effectiveArs = remainingArs;
-
     if (isIncome) {
-      plannedIncomesTotalArs = round2(plannedIncomesTotalArs + effectiveArs);
+      plannedIncomesTotalArs = round2(plannedIncomesTotalArs + effectiveFloatingArs);
     } else {
-      plannedExpensesRemainingArs = round2(plannedExpensesRemainingArs + effectiveArs);
+      plannedExpensesRemainingArs = round2(plannedExpensesRemainingArs + effectiveFloatingArs);
+      if (item.target_month <= currentMonth) {
+        currentMonthOutflowsArs = round2(currentMonthOutflowsArs + effectiveFloatingArs);
+      }
     }
 
-    if (effectiveArs <= 0.01 && !missingFx) continue;
+    if (effectiveFloatingArs <= 0.01 && !(pendingCommitments.length === 0 && missingFx)) continue;
 
     const monthRange = getMonthDateRange(item.target_month);
     const hasExactDate = Boolean(item.target_date && isValidIsoDate(item.target_date));
@@ -559,39 +844,99 @@ export function computeLiquidityPlan(
         : item.target_month === currentMonth
           ? today
           : monthRange.start;
-    const sortDate = displayDate < today ? today : displayDate;
+    const isPastDue = displayDate < today;
+    const sortDate = isPastDue ? today : displayDate;
 
-    const originalRatio = conv.ars > 0 ? effectiveArs / conv.ars : 1;
+    const originalRatio = conv.ars > 0 ? effectiveFloatingArs / conv.ars : 1;
     const originalRemaining = round2(item.amount * originalRatio);
 
     rawEvents.push({
       id: `plan:${item.id}`,
       date: displayDate,
-      month: item.target_month,
+      month: sortDate.slice(0, 7),
       kind: isIncome ? 'planned_income' : 'planned_expense',
       label: item.name,
-      subtitle: isIncome
-        ? linkedArs > 0
-          ? 'Ingreso planeado (remanente)'
-          : 'Ingreso planeado'
-        : linkedArs > 0
-          ? 'Presupuesto planeado (remanente)'
-          : 'Presupuesto planeado',
+      subtitle:
+        pendingCommitments.length > 0
+          ? isIncome
+            ? 'Resto sin agendar del ingreso'
+            : 'Resto sin agendar del presupuesto'
+          : isIncome
+            ? linkedArs > 0
+              ? 'Ingreso planeado (remanente)'
+              : 'Ingreso planeado'
+            : linkedArs > 0
+              ? 'Presupuesto planeado (remanente)'
+              : 'Presupuesto planeado',
       amount_original: isIncome ? originalRemaining : -originalRemaining,
       currency: item.currency,
-      amount_ars: isIncome ? effectiveArs : -effectiveArs,
+      amount_ars: isIncome ? effectiveFloatingArs : -effectiveFloatingArs,
       is_overdue: false,
       is_undated: !hasExactDate,
+      is_past_due: isPastDue,
+      original_date: isPastDue ? displayDate : undefined,
       source_id: item.id,
       sort_date: sortDate,
       sort_priority: isIncome ? 5 : 3,
     });
   }
 
+  // Optional monthly variable living estimate (deducts current month already spent to avoid double-counting)
+  let livingEstimateTotalArs = 0;
+  const effectiveLivingEstimateArs =
+    options.livingEstimateEnabled &&
+    typeof options.livingEstimateArs === 'number' &&
+    Number.isFinite(options.livingEstimateArs) &&
+    options.livingEstimateArs > 0
+      ? round2(options.livingEstimateArs)
+      : 0;
+
+  if (effectiveLivingEstimateArs > 0) {
+    const alreadySpentCurrent = Math.max(
+      0,
+      round2(plannerContext.current_month_variable_spent_ars ?? 0)
+    );
+    for (let i = 0; i < horizonMonths; i++) {
+      const month = addMonths(currentMonth, i);
+      const monthRange = getMonthDateRange(month);
+      const amt =
+        i === 0
+          ? Math.max(0, round2(effectiveLivingEstimateArs - alreadySpentCurrent))
+          : effectiveLivingEstimateArs;
+      if (amt <= 0.01) continue;
+
+      livingEstimateTotalArs = round2(livingEstimateTotalArs + amt);
+      if (i === 0) {
+        currentMonthOutflowsArs = round2(currentMonthOutflowsArs + amt);
+      }
+
+      rawEvents.push({
+        id: `living:${month}`,
+        date: monthRange.end,
+        month,
+        kind: 'living_estimate',
+        label: 'Gastos diarios estimados',
+        subtitle:
+          i === 0 && alreadySpentCurrent > 0
+            ? 'Resto variable estimado del mes'
+            : 'Estimado mensual variable',
+        amount_original: -amt,
+        currency: 'ARS',
+        amount_ars: -amt,
+        is_overdue: false,
+        is_undated: true,
+        is_past_due: false,
+        sort_date: monthRange.end,
+        sort_priority: 3,
+      });
+    }
+  }
+
   rawEvents.sort(
     (a, b) =>
       compareAscii(a.sort_date, b.sort_date) ||
       a.sort_priority - b.sort_priority ||
+      compareAscii(a.date, b.date) ||
       compareAscii(a.label, b.label) ||
       compareAscii(a.id, b.id)
   );
@@ -601,6 +946,9 @@ export function computeLiquidityPlan(
   let minBalanceDate = today;
   let minBalanceEventLabel = 'Liquidez base hoy';
 
+  const groupMap = new Map<string, LiquidityMonthlyGroup>();
+  const monthlyGroups: LiquidityMonthlyGroup[] = [];
+
   const timeline: LiquidityTimelineEvent[] = rawEvents.map((ev) => {
     runningBalance = round2(runningBalance + ev.amount_ars);
     if (runningBalance < minBalanceArs) {
@@ -609,20 +957,47 @@ export function computeLiquidityPlan(
       minBalanceEventLabel = ev.label;
     }
     const { sort_date: _sd, sort_priority: _sp, ...publicEv } = ev;
-    return {
+    const finalized: LiquidityTimelineEvent = {
       ...publicEv,
       running_balance_ars: runningBalance,
     };
+
+    let grp = groupMap.get(finalized.month);
+    if (!grp) {
+      grp = {
+        month: finalized.month,
+        events: [],
+        month_inflows_ars: 0,
+        month_outflows_ars: 0,
+        month_net_ars: 0,
+        closing_balance_ars: runningBalance,
+      };
+      groupMap.set(finalized.month, grp);
+      monthlyGroups.push(grp);
+    }
+    grp.events.push(finalized);
+    if (finalized.amount_ars >= 0) {
+      grp.month_inflows_ars = round2(grp.month_inflows_ars + finalized.amount_ars);
+    } else {
+      grp.month_outflows_ars = round2(grp.month_outflows_ars + Math.abs(finalized.amount_ars));
+    }
+    grp.month_net_ars = round2(grp.month_inflows_ars - grp.month_outflows_ars);
+    grp.closing_balance_ars = runningBalance;
+
+    return finalized;
   });
 
-  const freeTodayConservativeArs = round2(
-    baseLiquidityArs -
-      cardStatementsTotalArs -
-      recurringExpensesTotalArs -
-      plannedExpensesRemainingArs
+  const totalExpectedIncomesArs = round2(plannedIncomesTotalArs + recurringIncomesTotalArs);
+  const totalExpectedOutflowsArs = round2(
+    cardStatementsTotalArs +
+      recurringExpensesTotalArs +
+      plannedExpensesRemainingArs +
+      livingEstimateTotalArs
   );
-  const projectedWithPlanArs = round2(
-    freeTodayConservativeArs + plannedIncomesTotalArs + recurringIncomesTotalArs
+  const freeTodayConservativeArs = round2(baseLiquidityArs - totalExpectedOutflowsArs);
+  const projectedWithPlanArs = round2(freeTodayConservativeArs + totalExpectedIncomesArs);
+  const currentMonthFreeWithoutFutureIncomeArs = round2(
+    baseLiquidityArs - currentMonthOutflowsArs
   );
 
   return {
@@ -637,6 +1012,11 @@ export function computeLiquidityPlan(
     recurring_incomes_total_ars: recurringIncomesTotalArs,
     planned_expenses_remaining_ars: plannedExpensesRemainingArs,
     planned_incomes_total_ars: plannedIncomesTotalArs,
+    living_estimate_total_ars: livingEstimateTotalArs,
+    total_expected_incomes_ars: totalExpectedIncomesArs,
+    total_expected_outflows_ars: totalExpectedOutflowsArs,
+    current_month_outflows_ars: currentMonthOutflowsArs,
+    current_month_free_without_future_income_ars: currentMonthFreeWithoutFutureIncomeArs,
     free_today_conservative_ars: freeTodayConservativeArs,
     projected_with_plan_ars: projectedWithPlanArs,
     min_balance_ars: minBalanceArs,
@@ -646,8 +1026,10 @@ export function computeLiquidityPlan(
     beyond_horizon_card_ars: beyondHorizonCardArs,
     beyond_horizon_card_count: beyondHorizonCardCount,
     beyond_horizon_planned_count: beyondHorizonPlannedCount,
+    beyond_horizon_planned_ars: beyondHorizonPlannedArs,
     missing_fx_currencies: Array.from(missingFxSet),
     planned_evaluations: plannedEvaluations,
     timeline,
+    monthly_groups: monthlyGroups,
   };
 }

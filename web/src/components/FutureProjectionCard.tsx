@@ -39,7 +39,9 @@ export function FutureProjectionCard({
   const monthHasForeign = (m: FutureProjection['months'][number] | undefined) =>
     Boolean(
       m &&
-        ((m.recurring_usd_total_amount ?? 0) > 0 ||
+        ((m.card_one_pay_usd_total_amount ?? 0) > 0 ||
+          (m.card_one_pay_brl_total_amount ?? 0) > 0 ||
+          (m.recurring_usd_total_amount ?? 0) > 0 ||
           (m.recurring_brl_total_amount ?? 0) > 0 ||
           (m.installments_usd_total_amount ?? 0) > 0 ||
           (m.installments_brl_total_amount ?? 0) > 0)
@@ -57,6 +59,7 @@ export function FutureProjectionCard({
     (r) => r.active === 1 && r.type !== 'income'
   ).length;
   const accMap = new Map(accounts.map((a) => [a.id, a]));
+  const activeCardOnePay = activeMonth?.card_one_pay ?? [];
   const activeMonthRecurring = activeMonth?.recurring ?? [];
   const activeMonthHasRecurring =
     activeMonthRecurring.length > 0 ||
@@ -169,7 +172,17 @@ export function FutureProjectionCard({
       <div className="-mx-4 grid grid-cols-1 divide-y divide-white/8 border-y border-white/8 bg-[var(--bg-surface-subtle)] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         {projection.months.map((m, idx) => {
           const isSelected = idx === selectedMonthIdx;
-          const totalItems = m.installments.length + m.recurring.length;
+          const cardOnePayCount = m.card_one_pay?.length ?? 0;
+          const countParts: string[] = [];
+          if (cardOnePayCount > 0) countParts.push(`${cardOnePayCount} en 1 pago`);
+          if (m.installments.length > 0) {
+            countParts.push(
+              `${m.installments.length} ${m.installments.length === 1 ? 'cuota' : 'cuotas'}`
+            );
+          }
+          if (m.recurring.length > 0) {
+            countParts.push(`${m.recurring.length} ${m.recurring.length === 1 ? 'fijo' : 'fijos'}`);
+          }
           return (
             <button
               key={m.month}
@@ -190,24 +203,13 @@ export function FutureProjectionCard({
                 >
                   {formatMonthEs(m.month)}
                 </p>
-                {m.installments.length > 0 ? (
+                {countParts.length > 0 ? (
                   <span
                     className={`text-xs tabular-nums ${
                       isSelected ? 'font-medium text-[var(--filter-ink)]' : 'text-[var(--text-muted)]'
                     }`}
                   >
-                    {m.installments.length} {m.installments.length === 1 ? 'cuota' : 'cuotas'}
-                    {m.recurring.length > 0
-                      ? ` · ${m.recurring.length} ${m.recurring.length === 1 ? 'fijo' : 'fijos'}`
-                      : ''}
-                  </span>
-                ) : totalItems > 0 ? (
-                  <span
-                    className={`text-xs tabular-nums ${
-                      isSelected ? 'font-medium text-[var(--filter-ink)]' : 'text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {m.recurring.length} {m.recurring.length === 1 ? 'fijo' : 'fijos'}
+                    {countParts.join(' · ')}
                   </span>
                 ) : isSelected ? (
                   <span className="text-xs font-medium text-[var(--filter-ink)]">Seleccionado</span>
@@ -226,8 +228,53 @@ export function FutureProjectionCard({
 
       {activeMonth && (
         <div className="space-y-3">
-          {activeMonth.installments.length > 0 && (
+          {activeCardOnePay.length > 0 && (
             <div>
+              <p className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                Compras con TC en 1 pago ({formatMonthEs(activeMonth.month)})
+              </p>
+              <div className="space-y-1.5">
+                {activeCardOnePay.map((charge) => {
+                  const chargeAcc = accMap.get(charge.account_id);
+                  const chargeCurrency = charge.currency ?? chargeAcc?.currency ?? 'ARS';
+                  const arsEq =
+                    chargeCurrency !== 'ARS'
+                      ? formatFxEquivalent(charge.amount, chargeCurrency, fx)
+                      : null;
+                  return (
+                    <div
+                      key={charge.transaction_id}
+                      className="flex items-center justify-between gap-2 text-xs text-[var(--text-subtle)]"
+                    >
+                      <span className="truncate">
+                        {charge.description}
+                        {charge.third_party_name && (
+                          <span className="text-[var(--text-muted)]">
+                            {' '}
+                            · Tercero: {charge.third_party_name}
+                          </span>
+                        )}
+                        {chargeAcc && (
+                          <span className="text-[var(--text-muted)]"> · {chargeAcc.name}</span>
+                        )}
+                      </span>
+                      <span className="shrink-0 text-right tabular-nums">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {formatMoney(charge.amount, chargeCurrency)}
+                        </span>
+                        {arsEq && (
+                          <span className="ml-1.5 text-[var(--text-muted)]">({arsEq})</span>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {activeMonth.installments.length > 0 && (
+            <div className={activeCardOnePay.length > 0 ? 'border-t border-white/8 pt-2.5' : ''}>
               <p className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">
                 Cuotas activas en {formatMonthEs(activeMonth.month)}
               </p>
@@ -267,7 +314,11 @@ export function FutureProjectionCard({
 
           {activeMonthRecurring.length > 0 && (
             <div
-              className={activeMonth.installments.length > 0 ? 'border-t border-white/8 pt-2.5' : ''}
+              className={
+                activeCardOnePay.length > 0 || activeMonth.installments.length > 0
+                  ? 'border-t border-white/8 pt-2.5'
+                  : ''
+              }
             >
               <p className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">
                 Gastos fijos incluidos en {formatMonthEs(activeMonth.month)} (
@@ -308,13 +359,15 @@ export function FutureProjectionCard({
             </div>
           )}
 
-          {activeMonth.installments.length === 0 && activeMonthRecurring.length === 0 && (
-            <p className="text-xs text-[var(--text-muted)]">
-              {activeMonthHasRecurring
-                ? `Sin cuotas en ${formatMonthEs(activeMonth.month)}; solo gastos fijos programados.`
-                : `Sin cuotas ni gastos fijos registrados para ${formatMonthEs(activeMonth.month)}.`}
-            </p>
-          )}
+          {activeCardOnePay.length === 0 &&
+            activeMonth.installments.length === 0 &&
+            activeMonthRecurring.length === 0 && (
+              <p className="text-xs text-[var(--text-muted)]">
+                {activeMonthHasRecurring
+                  ? `Sin consumos de tarjeta en ${formatMonthEs(activeMonth.month)}; solo gastos fijos programados.`
+                  : `Sin consumos de tarjeta ni gastos fijos registrados para ${formatMonthEs(activeMonth.month)}.`}
+              </p>
+            )}
         </div>
       )}
 

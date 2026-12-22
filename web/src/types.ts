@@ -252,6 +252,16 @@ export interface RecurringItem {
   created_at: string;
 }
 
+export interface ProjectedCardCharge {
+  transaction_id: string;
+  description: string;
+  account_id: string;
+  currency?: string;
+  amount: number;
+  occurred_at: string;
+  third_party_name: string | null;
+}
+
 export interface ProjectedInstallment {
   transaction_id: string;
   description: string;
@@ -265,6 +275,10 @@ export interface ProjectedInstallment {
 
 export interface MonthProjection {
   month: string;
+  card_one_pay?: ProjectedCardCharge[];
+  card_one_pay_total_amount?: number;
+  card_one_pay_usd_total_amount?: number;
+  card_one_pay_brl_total_amount?: number;
   installments: ProjectedInstallment[];
   installments_total_amount: number;
   installments_usd_total_amount?: number;
@@ -303,6 +317,7 @@ export interface BootstrapResponse {
   recurringItems: RecurringItem[];
   plannedItems?: PlannedItem[];
   plannerContext?: PlannerContext;
+  plannerSettings?: PlannerSettings;
   projection: FutureProjection;
   cardStatements: CardStatement[];
   overdueStatements: OverdueCardAlert[];
@@ -398,11 +413,63 @@ export interface RealizePlannedItemPayload {
   close_plan?: boolean;
 }
 
+export type PlannedCommitmentStatus = 'pending' | 'paid';
+
+export interface PlannedCommitment {
+  id: string;
+  planned_item_id: string;
+  label: string;
+  amount: number;
+  currency: SupportedCurrency;
+  due_date: string;
+  status: PlannedCommitmentStatus;
+  paid_transaction_id: string | null;
+  created_at: string;
+}
+
+export interface PlannedCommitmentInput {
+  label: string;
+  amount: number;
+  currency?: string;
+  due_date: string;
+}
+
+export type PlannedCommitmentPatch = Partial<PlannedCommitmentInput> & {
+  status?: PlannedCommitmentStatus;
+  paid_transaction_id?: string | null;
+};
+
+export interface PlannerSettings {
+  living_estimate_enabled: boolean;
+  living_estimate_ars: number | null;
+}
+
+export interface PlannerRecurringMatchInfo {
+  recurring_id: string;
+  matched_tx_id: string;
+  matched_description: string;
+  matched_occurred_at: string;
+  matched_amount: number;
+  matched_currency: string;
+}
+
 export interface PlannedLinkedTotals {
   ars: number;
   usd: number;
   brl: number;
   count: number;
+}
+
+export type PlannerCardBreakdownKind = 'one_pay' | 'installment' | 'recurring';
+
+export interface PlannerCardStatementBreakdownItem {
+  kind: PlannerCardBreakdownKind;
+  label: string;
+  amount: number;
+  installment_number?: number;
+  installments_total?: number;
+  is_third_party?: boolean;
+  third_party_name?: string | null;
 }
 
 export interface PlannerCardStatementEntry {
@@ -422,12 +489,19 @@ export interface PlannerCardStatementEntry {
   installment_count: number;
   unposted_recurring_count: number;
   items_preview: string[];
+  breakdown?: PlannerCardStatementBreakdownItem[];
 }
 
 export interface PlannerContext {
   upcoming_card_statements: PlannerCardStatementEntry[];
   posted_current_month_recurring_ids: string[];
+  matched_current_month_recurring?: PlannerRecurringMatchInfo[];
   planned_linked_totals: Record<string, PlannedLinkedTotals>;
+  planned_commitments?: PlannedCommitment[];
+  suggested_living_estimate_ars?: number;
+  suggested_living_months_count?: number;
+  current_month_variable_spent_ars?: number;
+  third_party_pending_ars?: number;
 }
 
 export type LiquidityTimelineEventKind =
@@ -435,7 +509,9 @@ export type LiquidityTimelineEventKind =
   | 'recurring_expense'
   | 'recurring_income'
   | 'planned_expense'
-  | 'planned_income';
+  | 'planned_income'
+  | 'planned_commitment'
+  | 'living_estimate';
 
 export interface LiquidityTimelineEvent {
   id: string;
@@ -450,7 +526,18 @@ export interface LiquidityTimelineEvent {
   running_balance_ars: number;
   is_overdue: boolean;
   is_undated: boolean;
+  is_past_due?: boolean;
+  original_date?: string;
   source_id?: string;
+}
+
+export interface LiquidityMonthlyGroup {
+  month: string;
+  events: LiquidityTimelineEvent[];
+  month_inflows_ars: number;
+  month_outflows_ars: number;
+  month_net_ars: number;
+  closing_balance_ars: number;
 }
 
 export interface PlannedItemEvaluation {
@@ -459,6 +546,10 @@ export interface PlannedItemEvaluation {
   linked_count: number;
   linked_ars: number;
   remaining_ars: number;
+  pending_commitments_count: number;
+  pending_commitments_ars: number;
+  floating_remaining_ars: number;
+  commitments: PlannedCommitment[];
   progress_pct: number | null;
   is_over_budget: boolean;
   over_budget_ars: number;
@@ -471,6 +562,10 @@ export interface LiquidityPlanOptions {
   horizonMonths?: 1 | 3 | 6;
   selectedAccountIds?: string[];
   includeRecurringIncomes?: boolean;
+  excludedRecurringIds?: string[];
+  includedPastIncomeRecurringIds?: string[];
+  livingEstimateEnabled?: boolean;
+  livingEstimateArs?: number | null;
   fx?: Pick<FxSnapshot, 'usd_to_ars' | 'brl_to_ars'> | null;
 }
 
@@ -486,6 +581,11 @@ export interface LiquidityPlanResult {
   recurring_incomes_total_ars: number;
   planned_expenses_remaining_ars: number;
   planned_incomes_total_ars: number;
+  living_estimate_total_ars: number;
+  total_expected_incomes_ars: number;
+  total_expected_outflows_ars: number;
+  current_month_outflows_ars: number;
+  current_month_free_without_future_income_ars: number;
   free_today_conservative_ars: number;
   projected_with_plan_ars: number;
   min_balance_ars: number;
@@ -495,7 +595,9 @@ export interface LiquidityPlanResult {
   beyond_horizon_card_ars: number;
   beyond_horizon_card_count: number;
   beyond_horizon_planned_count: number;
+  beyond_horizon_planned_ars: number;
   missing_fx_currencies: SupportedCurrency[];
   planned_evaluations: PlannedItemEvaluation[];
   timeline: LiquidityTimelineEvent[];
+  monthly_groups: LiquidityMonthlyGroup[];
 }

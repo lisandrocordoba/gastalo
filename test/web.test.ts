@@ -697,6 +697,23 @@ describe('FX view-model subtitles and savingsOnly filter', () => {
       })
     ).toBe('Cuotas: $ 22.605,16 · Fijos: $ 0 · Incl. US$ 15 (≈ $ 18.750)');
 
+    expect(
+      buildProjectionMonthMeta({
+        card_one_pay_total_amount: 41600,
+        card_one_pay_usd_total_amount: 6.69,
+        card_one_pay_brl_total_amount: 0,
+        installments_total_amount: 33871.83,
+        installments_usd_total_amount: 0,
+        installments_brl_total_amount: 0,
+        recurring_total_amount: 101590,
+        recurring_usd_total_amount: 12.83,
+        recurring_brl_total_amount: 0,
+        fx_estimated_ars: 32649.15,
+      })
+    ).toBe(
+      '1 pago TC: $ 41.600 · Cuotas: $ 33.871,83 · Fijos: $ 101.590 · Incl. US$ 19,52 (≈ $ 32.649,15)'
+    );
+
     expect(formatFxEquivalent(5, 'USD', { usd_to_ars: 1250, brl_to_ars: 210 })).toBe('≈ $ 6.250');
     expect(formatFxEquivalent(10, 'BRL', { usd_to_ars: 1250, brl_to_ars: 210 })).toBe('≈ $ 2.100');
     expect(formatFxEquivalent(100, 'ARS', { usd_to_ars: 1250, brl_to_ars: 210 })).toBeNull();

@@ -9,21 +9,18 @@ import {
   KeyRound,
   LayoutDashboard,
   MessageSquareText,
-  Pause,
-  Pencil,
   PieChart,
-  Play,
   Plus,
   Receipt,
   RefreshCw,
   Settings,
   Sparkles,
-  Trash2,
   Wallet,
 } from 'lucide-react';
 import {
   createAccount,
   createCategory,
+  createPlannedCommitment,
   createPlannedItem,
   createRecurringItem,
   createSharedPurchase,
@@ -31,6 +28,7 @@ import {
   createTransaction,
   deleteAccount,
   deleteCategory,
+  deletePlannedCommitment,
   deletePlannedItem,
   deleteRecurringItem,
   deleteTag,
@@ -40,6 +38,7 @@ import {
   formatMoney,
   getStoredToken,
   payCardStatement,
+  realizePlannedCommitment,
   realizePlannedItem,
   reconcileAccount,
   setStoredToken,
@@ -47,7 +46,9 @@ import {
   updateAccount,
   updateCategory,
   updateFxSettings,
+  updatePlannedCommitment,
   updatePlannedItem,
+  updatePlannerSettings,
   updateRecurringItem,
   updateTag,
   updateTransaction,
@@ -64,9 +65,12 @@ import {
   getMonthRange,
   type DateRangeValue,
 } from './components/DateRangePicker';
-import { FutureProjectionCard } from './components/FutureProjectionCard';
 import { HelpModal } from './components/HelpModal';
-import { LiquidityPlannerCard } from './components/LiquidityPlannerCard';
+import {
+  DEFAULT_PLANNER_SIM_STATE,
+  LiquidityPlannerCard,
+  type PlannerSimulationState,
+} from './components/LiquidityPlannerCard';
 import { hasOpenModal } from './components/Modal';
 import { MonthlyChart } from './components/MonthlyChart';
 import { PlannedItemModal } from './components/PlannedItemModal';
@@ -85,11 +89,11 @@ import type {
   AccountType,
   AccountWithBalance,
   BootstrapResponse,
+  PlannedCommitment,
   PlannedItem,
   RecurringItem,
   Transaction,
 } from './types';
-import { formatFxEquivalent } from './utils/dashboardViewModel';
 import { formatMonthEs, formatShortDateEs } from './utils/format';
 import {
   filterPaidStatementItems,
@@ -180,6 +184,7 @@ export function App() {
   const [realizingPlanned, setRealizingPlanned] = useState<{
     item: PlannedItem;
     suggestedAmount?: number;
+    commitment?: PlannedCommitment;
   } | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountWithBalance | null>(null);
@@ -218,6 +223,17 @@ export function App() {
   const [pendingDeletePlanned, setPendingDeletePlanned] = useState<PlannedItem | null>(null);
   const [deletingPlanned, setDeletingPlanned] = useState(false);
   const [deletePlannedError, setDeletePlannedError] = useState('');
+
+  const [pendingDeleteCommitment, setPendingDeleteCommitment] = useState<{
+    plan: PlannedItem;
+    commitment: PlannedCommitment;
+  } | null>(null);
+  const [deletingCommitment, setDeletingCommitment] = useState(false);
+  const [deleteCommitmentError, setDeleteCommitmentError] = useState('');
+
+  const [plannerSimState, setPlannerSimState] = useState<PlannerSimulationState>(
+    DEFAULT_PLANNER_SIM_STATE
+  );
 
   const authInputRef = useRef<HTMLInputElement>(null);
   const authSubmittedRef = useRef(false);
@@ -459,6 +475,12 @@ export function App() {
           setModalInitialMode('manual');
           setModalOpen(true);
         }
+      } else if ((e.key === 'p' || e.key === 'P') && activeView === 'futuro') {
+        if (data && data.accounts.length > 0) {
+          e.preventDefault();
+          setEditingPlanned(null);
+          setPlannedModalOpen(true);
+        }
       } else if (e.key === '/') {
         if (data && data.accounts.length > 0) {
           e.preventDefault();
@@ -485,6 +507,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     data,
+    activeView,
     modalOpen,
     accountModalOpen,
     recurringModalOpen,
@@ -610,10 +633,6 @@ export function App() {
   );
   const accountCurrencyMap = useMemo(
     () => new Map((data?.accounts ?? []).map((a) => [a.id, a.currency])),
-    [data]
-  );
-  const accById = useMemo(
-    () => new Map((data?.accounts ?? []).map((a) => [a.id, a])),
     [data]
   );
   const planCategoryMap = useMemo(() => {
@@ -1421,16 +1440,7 @@ export function App() {
                 />
               </section>
             ) : (
-              <section id="future-section" className="space-y-4">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-[#f3f5f8]">
-                    Proyección y simulador de liquidez
-                  </h2>
-                  <span className="text-xs text-[#8b95a7]">
-                    Simulá ingresos futuros, presupuestos y compromisos sin alterar tus saldos reales
-                  </span>
-                </div>
-
+              <section id="future-section">
                 <LiquidityPlannerCard
                   today={data.today ?? todayStr()}
                   accounts={data.accounts}
@@ -1438,8 +1448,11 @@ export function App() {
                   recurringItems={data.recurringItems}
                   plannedItems={data.plannedItems ?? []}
                   plannerContext={data.plannerContext}
+                  plannerSettings={data.plannerSettings}
                   fx={data.fx}
                   refreshVersion={dataRefreshVersion}
+                  simState={plannerSimState}
+                  onChangeSimState={setPlannerSimState}
                   onAddPlanned={() => {
                     setEditingPlanned(null);
                     setPlannedModalOpen(true);
@@ -1478,9 +1491,9 @@ export function App() {
                       { rethrow: true }
                     );
                   }}
-                  onRealizePlanned={(item, suggestedAmount) => {
+                  onRealizePlanned={(item, suggestedAmount, commitment) => {
                     setEditingTx(null);
-                    setRealizingPlanned({ item, suggestedAmount });
+                    setRealizingPlanned({ item, suggestedAmount, commitment });
                     setModalInitialMode('manual');
                     setModalOpen(true);
                   }}
@@ -1488,149 +1501,67 @@ export function App() {
                     setDeletePlannedError('');
                     setPendingDeletePlanned(item);
                   }}
-                  onOpenFxSettings={() => openSettingsModal('fx')}
-                />
-
-                <FutureProjectionCard
-                  projection={data.projection}
-                  recurringItems={data.recurringItems}
-                  accounts={data.accounts}
-                  fx={data.fx}
-                  showFooterActions={false}
-                  onAddRecurring={() => openCreateRecurringModal()}
-                  onManageRecurring={() => openSettingsModal('recurring')}
-                  onOpenFxSettings={() => openSettingsModal('fx')}
-                />
-
-                <div className="rounded-2xl border border-white/10 bg-[var(--bg-surface)] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                        Fijos y suscripciones ({data.recurringItems.length})
-                      </h3>
-                      <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                        Gastos fijos, suscripciones e ingresos mensuales (ej. sueldo) incluidos en la proyección.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={data.accounts.length === 0}
-                      onClick={() => openCreateRecurringModal()}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--action-bg)] px-3.5 py-1.5 text-xs font-semibold text-[var(--action-ink)] transition hover:bg-[var(--action-bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Agregar fijo
-                    </button>
-                  </div>
-
-                  {data.recurringItems.length === 0 ? (
-                    <p className="mt-3 rounded-xl border border-dashed border-white/12 bg-[var(--bg-surface-subtle)] p-4 text-center text-xs text-[var(--text-muted)]">
-                      Todavía no cargaste fijos ni suscripciones. Sumá servicios, suscripciones o tu sueldo mensual para proyectar tus próximos meses.
-                    </p>
-                  ) : (
-                    <div className="mt-3 divide-y divide-white/8">
-                      {data.recurringItems.map((item) => {
-                        const acc = accById.get(item.account_id);
-                        const isRecIncome = item.type === 'income';
-                        const arsEq =
-                          item.currency !== 'ARS'
-                            ? formatFxEquivalent(item.amount, item.currency, data.fx)
-                            : null;
-                        return (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-3 py-2.5 text-xs first:pt-1 last:pb-1"
-                          >
-                            <div
-                              className={`min-w-0 ${
-                                item.active === 1
-                                  ? 'text-[var(--text-primary)]'
-                                  : 'text-[var(--text-muted)] line-through'
-                              }`}
-                            >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <p className="truncate font-medium">{item.name}</p>
-                                {isRecIncome && (
-                                  <span className="rounded-md border border-emerald-400/30 bg-emerald-400/10 px-1.5 py-0.2 text-[11px] font-medium text-[#34d399]">
-                                    Ingreso fijo
-                                  </span>
-                                )}
-                              </div>
-                              <p className="mt-0.5 text-[var(--text-muted)]">
-                                {acc?.name ?? item.account_id}
-                                {item.start_month ? ` · desde ${formatMonthEs(item.start_month)}` : ''}
-                                {item.day_of_month ? ` · día ${item.day_of_month}` : ''}
-                                {item.active === 0 ? ' · pausado' : ''}
-                              </p>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <span className="mr-1 text-right tabular-nums">
-                                <span
-                                  className={`font-semibold ${
-                                    isRecIncome
-                                      ? 'text-[var(--positive)]'
-                                      : 'text-[var(--text-primary)]'
-                                  }`}
-                                >
-                                  {isRecIncome ? '+' : ''}
-                                  {formatMoney(item.amount, item.currency)}
-                                </span>
-                                {arsEq && (
-                                  <span className="ml-1.5 text-[var(--text-muted)]">({arsEq})</span>
-                                )}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => openEditRecurringModal(item)}
-                                aria-label={`Editar ${item.name}`}
-                                title="Editar"
-                                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-white/8 hover:text-[var(--text-primary)] sm:min-h-[36px] sm:min-w-[36px]"
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={
-                                  item.active === 1 ? `Pausar ${item.name}` : `Activar ${item.name}`
-                                }
-                                title={item.active === 1 ? 'Pausar' : 'Activar'}
-                                onClick={() =>
-                                  void runAction(async () => {
-                                    const nextActive = item.active === 1 ? 0 : 1;
-                                    await updateRecurringItem(item.id, { active: nextActive });
-                                    await loadData(dateRange, statementMonth);
-                                    showToast(
-                                      nextActive === 1 ? 'Gasto fijo activado' : 'Gasto fijo pausado'
-                                    );
-                                  }, 'No se pudo actualizar el gasto fijo')
-                                }
-                                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-white/8 hover:text-[var(--text-primary)] sm:min-h-[36px] sm:min-w-[36px]"
-                              >
-                                {item.active === 1 ? (
-                                  <Pause className="h-3.5 w-3.5" />
-                                ) : (
-                                  <Play className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Eliminar ${item.name}`}
-                                title="Eliminar"
-                                onClick={() => {
-                                  setDeleteRecurringError('');
-                                  setPendingDeleteRecurring(item);
-                                }}
-                                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-rose-400/15 hover:text-[var(--negative)] sm:min-h-[36px] sm:min-w-[36px]"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
+                  onCreateCommitment={async (planId, input) => {
+                    await runAction(
+                      async () => {
+                        await createPlannedCommitment(planId, input);
+                        await loadData(dateRange, statementMonth);
+                        showToast('Pago agendado dentro del plan');
+                      },
+                      'No se pudo agendar el pago',
+                      { rethrow: true }
+                    );
+                  }}
+                  onRequestDeleteCommitment={(plan, commitment) => {
+                    setDeleteCommitmentError('');
+                    setPendingDeleteCommitment({ plan, commitment });
+                  }}
+                  onSavePlannerSettings={async (patch) => {
+                    await runAction(
+                      async () => {
+                        await updatePlannerSettings(patch);
+                        await loadData(dateRange, statementMonth);
+                        showToast(
+                          patch.living_estimate_enabled === false
+                            ? 'Gastos diarios desactivados'
+                            : 'Estimado de gastos diarios guardado'
                         );
-                      })}
-                    </div>
-                  )}
-                </div>
+                      },
+                      'No se pudo guardar la configuración del simulador',
+                      { rethrow: true }
+                    );
+                  }}
+                  onAddRecurring={() => openCreateRecurringModal()}
+                  onEditRecurring={(item) => openEditRecurringModal(item)}
+                  onToggleRecurringActive={async (item) => {
+                    const isInc = item.type === 'income';
+                    const nextActive = item.active === 1 ? 0 : 1;
+                    await runAction(async () => {
+                      await updateRecurringItem(item.id, { active: nextActive });
+                      await loadData(dateRange, statementMonth);
+                      showToast(
+                        isInc
+                          ? nextActive === 1
+                            ? 'Ingreso fijo activado'
+                            : 'Ingreso fijo pausado'
+                          : nextActive === 1
+                            ? 'Gasto fijo activado'
+                            : 'Gasto fijo pausado'
+                      );
+                    }, `No se pudo actualizar el ${isInc ? 'ingreso fijo' : 'gasto fijo'}`);
+                  }}
+                  onDeleteRecurring={(item) => {
+                    setDeleteRecurringError('');
+                    setPendingDeleteRecurring(item);
+                  }}
+                  onInspectThirdParty={
+                    data.summary.third_party_by_person.length > 0
+                      ? jumpToThirdPartyBreakdown
+                      : undefined
+                  }
+                  onJumpToCardStatement={jumpToCardStatements}
+                  onOpenFxSettings={() => openSettingsModal('fx')}
+                />
               </section>
             )}
           </div>
@@ -1746,10 +1677,14 @@ export function App() {
 
       <ConfirmDialog
         open={Boolean(pendingDeleteRecurring)}
-        title="Eliminar gasto fijo"
+        title={
+          pendingDeleteRecurring?.type === 'income'
+            ? 'Eliminar ingreso fijo'
+            : 'Eliminar gasto fijo'
+        }
         message={
           pendingDeleteRecurring
-            ? `¿Eliminar "${pendingDeleteRecurring.name}"? Los pagos ya registrados en el historial no se borran.`
+            ? `¿Eliminar "${pendingDeleteRecurring.name}"? Los movimientos ya registrados en el historial no se borran.`
             : ''
         }
         confirmLabel="Eliminar"
@@ -1761,6 +1696,7 @@ export function App() {
         }}
         onConfirm={async () => {
           if (!pendingDeleteRecurring || deletingRecurring) return;
+          const isInc = pendingDeleteRecurring.type === 'income';
           setDeletingRecurring(true);
           setDeleteRecurringError('');
           try {
@@ -1768,15 +1704,21 @@ export function App() {
               async () => {
                 await deleteRecurringItem(pendingDeleteRecurring.id);
                 await loadData(dateRange, statementMonth);
-                showToast('Gasto fijo eliminado');
+                showToast(isInc ? 'Ingreso fijo eliminado' : 'Gasto fijo eliminado');
               },
-              'No se pudo eliminar el gasto fijo',
+              isInc
+                ? 'No se pudo eliminar el ingreso fijo'
+                : 'No se pudo eliminar el gasto fijo',
               { rethrow: true }
             );
             setPendingDeleteRecurring(null);
           } catch (err) {
             setDeleteRecurringError(
-              err instanceof Error ? err.message : 'No se pudo eliminar el gasto fijo'
+              err instanceof Error
+                ? err.message
+                : isInc
+                  ? 'No se pudo eliminar el ingreso fijo'
+                  : 'No se pudo eliminar el gasto fijo'
             );
           } finally {
             setDeletingRecurring(false);
@@ -1832,6 +1774,52 @@ export function App() {
         }}
       />
 
+      <ConfirmDialog
+        open={Boolean(pendingDeleteCommitment)}
+        title="Quitar pago agendado"
+        message={
+          pendingDeleteCommitment
+            ? `¿Quitar "${pendingDeleteCommitment.commitment.label}" (${formatMoney(
+                pendingDeleteCommitment.commitment.amount,
+                pendingDeleteCommitment.commitment.currency
+              )}) de "${pendingDeleteCommitment.plan.name}"? Ese monto volverá al remanente del plan.`
+            : ''
+        }
+        confirmLabel="Quitar"
+        busy={deletingCommitment}
+        error={deleteCommitmentError}
+        onCancel={() => {
+          setDeleteCommitmentError('');
+          setPendingDeleteCommitment(null);
+        }}
+        onConfirm={async () => {
+          if (!pendingDeleteCommitment || deletingCommitment) return;
+          setDeletingCommitment(true);
+          setDeleteCommitmentError('');
+          try {
+            await runAction(
+              async () => {
+                await deletePlannedCommitment(
+                  pendingDeleteCommitment.plan.id,
+                  pendingDeleteCommitment.commitment.id
+                );
+                await loadData(dateRange, statementMonth);
+                showToast('Pago agendado quitado');
+              },
+              'No se pudo quitar el pago agendado',
+              { rethrow: true }
+            );
+            setPendingDeleteCommitment(null);
+          } catch (err) {
+            setDeleteCommitmentError(
+              err instanceof Error ? err.message : 'No se pudo quitar el pago agendado'
+            );
+          } finally {
+            setDeletingCommitment(false);
+          }
+        }}
+      />
+
       {data && (
         <TransactionModal
           open={modalOpen}
@@ -1840,18 +1828,31 @@ export function App() {
             realizingPlanned
               ? ({
                   type: realizingPlanned.item.type,
-                  amount: realizingPlanned.suggestedAmount ?? realizingPlanned.item.amount,
-                  currency: realizingPlanned.item.currency,
+                  amount:
+                    realizingPlanned.commitment?.amount ??
+                    realizingPlanned.suggestedAmount ??
+                    realizingPlanned.item.amount,
+                  currency:
+                    realizingPlanned.commitment?.currency ?? realizingPlanned.item.currency,
                   account_id: realizingPlanned.item.account_id,
                   category_id: realizingPlanned.item.category_id,
-                  description: realizingPlanned.item.name,
-                  occurred_at:
-                    realizingPlanned.item.target_date &&
-                    realizingPlanned.item.target_date <= (data.today ?? todayStr())
+                  description: realizingPlanned.commitment
+                    ? `${realizingPlanned.item.name} · ${realizingPlanned.commitment.label}`
+                    : realizingPlanned.item.name,
+                  occurred_at: realizingPlanned.commitment
+                    ? realizingPlanned.commitment.due_date <= (data.today ?? todayStr())
+                      ? realizingPlanned.commitment.due_date
+                      : data.today ?? todayStr()
+                    : realizingPlanned.item.target_date &&
+                        realizingPlanned.item.target_date <= (data.today ?? todayStr())
                       ? realizingPlanned.item.target_date
                       : data.today ?? todayStr(),
                   planned_item_id: realizingPlanned.item.id,
-                  defaultClosePlan: realizingPlanned.item.type === 'income',
+                  defaultClosePlan:
+                    !realizingPlanned.commitment && realizingPlanned.item.type === 'income',
+                  bannerText: realizingPlanned.commitment
+                    ? `Registrando pago agendado "${realizingPlanned.commitment.label}" dentro de ${realizingPlanned.item.name}.`
+                    : undefined,
                 } satisfies TransactionModalPrefill)
               : null
           }
@@ -1880,10 +1881,33 @@ export function App() {
           onSubmit={async (payload) => {
             const { id, close_plan, ...txPayload } = payload;
             const isEdit = Boolean(id);
-            const shouldRealizeClose = Boolean(!isEdit && txPayload.planned_item_id && close_plan);
+            const targetCommitment =
+              !isEdit &&
+              realizingPlanned?.commitment &&
+              txPayload.planned_item_id === realizingPlanned.item.id
+                ? realizingPlanned.commitment
+                : null;
+            const shouldRealizeClose = Boolean(
+              !isEdit && !targetCommitment && txPayload.planned_item_id && close_plan
+            );
             try {
               if (id) {
                 await updateTransaction(id, txPayload);
+              } else if (targetCommitment && txPayload.planned_item_id) {
+                await realizePlannedCommitment(txPayload.planned_item_id, targetCommitment.id, {
+                  account_id: txPayload.account_id,
+                  amount: txPayload.amount,
+                  currency: txPayload.currency,
+                  category_id: txPayload.category_id ?? null,
+                  description: txPayload.description,
+                  occurred_at: txPayload.occurred_at,
+                  budget_month: txPayload.budget_month ?? null,
+                  statement_month: txPayload.statement_month ?? null,
+                  installments_total: txPayload.installments_total ?? null,
+                  first_installment_month: txPayload.first_installment_month ?? null,
+                  tags: txPayload.tags,
+                  close_plan: Boolean(close_plan),
+                });
               } else if (shouldRealizeClose && txPayload.planned_item_id) {
                 await realizePlannedItem(txPayload.planned_item_id, {
                   account_id: txPayload.account_id,
@@ -1912,17 +1936,32 @@ export function App() {
             showToast(
               isEdit
                 ? 'Movimiento actualizado'
-                : shouldRealizeClose
-                  ? 'Movimiento registrado y plan cerrado'
-                  : txPayload.planned_item_id
-                    ? 'Movimiento registrado y asociado al plan'
-                    : 'Movimiento registrado'
+                : targetCommitment
+                  ? 'Pago agendado registrado en el plan'
+                  : shouldRealizeClose
+                    ? 'Movimiento registrado y plan cerrado'
+                    : txPayload.planned_item_id
+                      ? 'Movimiento registrado y asociado al plan'
+                      : 'Movimiento registrado'
             );
           }}
           onSubmitShared={async (payload) => {
             const { close_plan, ...sharedPayload } = payload;
+            const targetCommitment =
+              realizingPlanned?.commitment &&
+              sharedPayload.planned_item_id === realizingPlanned.item.id
+                ? realizingPlanned.commitment
+                : null;
             try {
-              await createSharedPurchase(sharedPayload);
+              const res = await createSharedPurchase(sharedPayload);
+              if (targetCommitment && sharedPayload.planned_item_id) {
+                const ownTx = res.transactions.find((t) => t.type === 'expense');
+                await updatePlannedCommitment(
+                  sharedPayload.planned_item_id,
+                  targetCommitment.id,
+                  { status: 'paid', paid_transaction_id: ownTx?.id ?? null }
+                );
+              }
               if (close_plan && sharedPayload.planned_item_id) {
                 await updatePlannedItem(sharedPayload.planned_item_id, { status: 'completed' });
               }
@@ -1934,9 +1973,11 @@ export function App() {
             setRealizingPlanned(null);
             await loadData(dateRange, statementMonth);
             showToast(
-              close_plan && sharedPayload.planned_item_id
-                ? 'Compra compartida registrada y plan cerrado'
-                : 'Compra compartida registrada'
+              targetCommitment
+                ? 'Compra compartida registrada y pago agendado cumplido'
+                : close_plan && sharedPayload.planned_item_id
+                  ? 'Compra compartida registrada y plan cerrado'
+                  : 'Compra compartida registrada'
             );
           }}
           onDelete={(id) =>

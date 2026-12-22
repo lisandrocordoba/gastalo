@@ -204,11 +204,14 @@ export function buildProjectionTitle(accounts: Pick<AccountWithBalance, 'type' |
 }
 
 /**
- * Formats the breakdown subtitle for a single projected month (installments + recurring items).
+ * Formats the breakdown subtitle for a single projected month (1-pay card charges + installments + recurring items).
  */
 export function buildProjectionMonthMeta(
   m: Pick<
     MonthProjection,
+    | 'card_one_pay_total_amount'
+    | 'card_one_pay_usd_total_amount'
+    | 'card_one_pay_brl_total_amount'
     | 'installments_total_amount'
     | 'installments_usd_total_amount'
     | 'installments_brl_total_amount'
@@ -218,12 +221,21 @@ export function buildProjectionMonthMeta(
     | 'fx_estimated_ars'
   >
 ): string {
-  const parts = [
-    `Cuotas: ${formatMoney(m.installments_total_amount)}`,
-    `Fijos: ${formatMoney(m.recurring_total_amount)}`,
-  ];
-  const totalUsd = (m.recurring_usd_total_amount ?? 0) + (m.installments_usd_total_amount ?? 0);
-  const totalBrl = (m.recurring_brl_total_amount ?? 0) + (m.installments_brl_total_amount ?? 0);
+  const parts: string[] = [];
+  if ((m.card_one_pay_total_amount ?? 0) > 0) {
+    parts.push(`1 pago TC: ${formatMoney(m.card_one_pay_total_amount ?? 0)}`);
+  }
+  parts.push(`Cuotas: ${formatMoney(m.installments_total_amount)}`);
+  parts.push(`Fijos: ${formatMoney(m.recurring_total_amount)}`);
+
+  const totalUsd =
+    (m.card_one_pay_usd_total_amount ?? 0) +
+    (m.recurring_usd_total_amount ?? 0) +
+    (m.installments_usd_total_amount ?? 0);
+  const totalBrl =
+    (m.card_one_pay_brl_total_amount ?? 0) +
+    (m.recurring_brl_total_amount ?? 0) +
+    (m.installments_brl_total_amount ?? 0);
   const fxEst = m.fx_estimated_ars ?? 0;
 
   if (fxEst > 0 && (totalUsd > 0 || totalBrl > 0)) {
