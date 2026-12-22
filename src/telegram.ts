@@ -33,8 +33,10 @@ import {
   listRecurringItems,
   listTags,
   listTransactions,
+  loadCardAlertSnapshot,
   updateTransaction,
 } from './db';
+import { computeCardDueNotifications, formatCardDueOverviewHtml } from './cardAlerts';
 import { fxSnapshotToRates, resolveFxSnapshot } from './fx';
 import { answerFinancialQuery, extractBatchFromImages, parseMessageWithGemini } from './gemini';
 import {
@@ -694,6 +696,7 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
       '/fijos — Listar gastos fijos y suscripciones activas',
       '/resumen [YYYY-MM] — Resumen del mes actual o indicado',
       '/saldos — Saldos de todas tus cuentas y tarjetas',
+      '/vencimientos — Vencimientos de tarjetas pendientes y próximos (alias /tarjetas)',
       '/futuro — Cuotas y gastos fijos próximos vs. reservas',
       '/ultimos — Últimos 5 movimientos',
       '',
@@ -934,6 +937,24 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
     }
 
     await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
+    return;
+  }
+
+  if (cmd === '/vencimientos' || cmd === '/tarjetas') {
+    const today = todayInTimezone(tz);
+    const snapshot = await loadCardAlertSnapshot(env.DB);
+    const evaluation = computeCardDueNotifications(
+      snapshot.accounts,
+      snapshot.cardTransactions,
+      snapshot.recurringItems,
+      { today }
+    );
+    await sendMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      formatCardDueOverviewHtml(evaluation),
+      dashboardKeyboard(env, '💳 Abrir tarjetas')
+    );
     return;
   }
 

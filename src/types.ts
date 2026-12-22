@@ -338,6 +338,23 @@ export interface OverdueCardAlert {
   status: 'pending' | 'partial';
 }
 
+export type CardDueAlertLevel = 'overdue' | 'due_today' | 'upcoming';
+
+export interface CardDueNotification {
+  account_id: string;
+  account_name: string;
+  currency: string;
+  statement_month: string;
+  due_date: string;
+  days_until_due: number;
+  level: CardDueAlertLevel;
+  total_due: number;
+  remaining_due: number;
+  unposted_recurring_total: number;
+  unposted_recurring_count: number;
+  status: 'pending' | 'partial';
+}
+
 export interface PayStatementInput {
   card_account_id: string;
   statement_month: string;

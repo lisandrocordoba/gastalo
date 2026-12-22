@@ -49,6 +49,7 @@ import {
   updateTransaction,
 } from './db';
 import { fxSnapshotToRates, resolveFxSnapshot, saveFxConfig } from './fx';
+import { runScheduledCardDueAlerts } from './cardAlerts';
 import { computePlannerContext } from './planner';
 import type { TelegramUpdate } from './telegram';
 import {
@@ -1199,6 +1200,37 @@ app.put('/api/settings/fx', async (c) => {
   return c.json({ fx });
 });
 
+app.post('/api/alerts/cards/run', async (c) => {
+  let body: { dryRun?: boolean; force?: boolean; today?: string; leadDays?: number } = {};
+  const contentLength = c.req.header('content-length');
+  if (contentLength !== '0') {
+    try {
+      const parsed = await c.req.json<typeof body>();
+      if (parsed && typeof parsed === 'object') {
+        body = parsed;
+      }
+    } catch {
+      body = {};
+    }
+  }
+  if (body.today !== undefined && (!body.today || !isValidIsoDate(body.today))) {
+    return c.json({ error: 'today inválido (formato esperado YYYY-MM-DD)' }, 400);
+  }
+  if (
+    body.leadDays !== undefined &&
+    (!Number.isInteger(body.leadDays) || body.leadDays < 1 || body.leadDays > 31)
+  ) {
+    return c.json({ error: 'leadDays debe ser un entero entre 1 y 31' }, 400);
+  }
+  const result = await runScheduledCardDueAlerts(c.env, {
+    today: body.today,
+    leadDays: body.leadDays,
+    dryRun: Boolean(body.dryRun),
+    force: Boolean(body.force),
+  });
+  return c.json(result);
+});
+
 app.get('/api/projection', async (c) => {
   const tz = c.env.TIMEZONE || 'America/Argentina/Buenos_Aires';
   const startMonth =
@@ -1302,4 +1334,15 @@ app.all('*', (c) => {
   return c.env.ASSETS.fetch(c.req.raw);
 });
 
-export default app;
+export { app };
+
+export default {
+  fetch: app.fetch,
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    ctx.waitUntil(runScheduledCardDueAlerts(env));
+  },
+};
