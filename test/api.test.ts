@@ -1290,7 +1290,9 @@ describe('Backend HTTP/D1 API integration', () => {
           full.recurringItems,
           expectedReservas,
           addMonths(boot.today.slice(0, 7), 1),
-          3
+          3,
+          undefined,
+          full.accounts
         );
 
         expect(boot.accounts).toEqual(expectedSummary.accounts);
@@ -1435,7 +1437,8 @@ describe('Backend HTTP/D1 API integration', () => {
         expectedReservas,
         addMonths(boot.today.slice(0, 7), 1),
         3,
-        fxRates
+        fxRates,
+        full.accounts
       );
 
       expect(boot.summary).toEqual(expectedSummary);
@@ -1452,13 +1455,18 @@ describe('Backend HTTP/D1 API integration', () => {
       expect(boot.projection.months[0].fx_estimated_ars).toBe(6250);
       expect(boot.projection.months[0].total_committed).toBe(6250);
 
-      // /api/projection also uses active FX
+      // /api/projection also uses active FX and includes 1-pago card charges due in 2026-12 (Cloud Pro 20 USD + AI Pro 5 USD = 25 USD -> 31,250 ARS)
       const projRes = await apiJson<FutureProjection & { fx: FxSnapshot }>(
         env,
         '/api/projection?startMonth=2026-12&months=2'
       );
       expect(projRes.status).toBe(200);
-      expect(projRes.data.months[0].fx_estimated_ars).toBe(6250);
+      expect(projRes.data.months[0].card_one_pay_usd_total_amount).toBe(20);
+      expect(projRes.data.months[0].card_one_pay.map((c) => c.description)).toEqual(['Cloud Pro']);
+      expect(projRes.data.months[0].fx_estimated_ars).toBe(31250);
+      expect(projRes.data.months[0].total_committed).toBe(31250);
+      expect(projRes.data.months[1].card_one_pay).toEqual([]);
+      expect(projRes.data.months[1].fx_estimated_ars).toBe(6250);
       expect(projRes.data.fx.usd_to_ars).toBe(1250);
     });
 
@@ -2107,6 +2115,143 @@ describe('Backend HTTP/D1 API integration', () => {
       expect(csvText).toContain('Plan');
       expect(csvText).toContain("'=Escapada Sierra");
       expect(csvText).toContain(',100,');
+    });
+
+    it('manages planned commitments, planner settings persistence, and strict occurred_at recurring cashflow in bootstrap', async () => {
+      const wallet = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Billetera ARS',
+            type: 'wallet',
+            currency: 'ARS',
+            initial_balance: 500000,
+            is_default: 1,
+          }),
+        })
+      ).data.account;
+
+      // Recurring salary on day 30 starting Dec 2026
+      await apiJson(env, '/api/recurring', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Sueldo',
+          type: 'income',
+          amount: 1800000,
+          account_id: wallet.id,
+          category_id: 'sueldo',
+          day_of_month: 30,
+          start_month: '2026-12',
+        }),
+      });
+
+      // Nov 26 salary attributed to budget_month 2026-12 MUST NOT suppress Dec 30 salary in plannerContext
+      await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'income',
+          amount: 950000,
+          account_id: wallet.id,
+          category_id: 'sueldo',
+          description: 'Sueldo',
+          occurred_at: '2026-11-26',
+          budget_month: '2026-12',
+        }),
+      });
+
+      // Create multi-month vacation plan + scheduled commitment (lent card payment in Jan)
+      const plan = (
+        await apiJson<{ plannedItem: PlannedItem }>(env, '/api/planned', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Viaje Verano',
+            type: 'expense',
+            amount: 2000000,
+            target_month: '2027-03',
+            category_id: 'viajes',
+          }),
+        })
+      ).data.plannedItem;
+
+      const createdComm = await apiJson<{ commitment: { id: string; status: string; amount: number } }>(
+        env,
+        `/api/planned/${plan.id}/commitments`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            label: 'Hotel 2 (TC prestada)',
+            amount: 350000,
+            currency: 'ARS',
+            due_date: '2027-01-09',
+          }),
+        }
+      );
+      expect(createdComm.status).toBe(201);
+      const commId = createdComm.data.commitment.id;
+      expect(createdComm.data.commitment.status).toBe('pending');
+
+      // Persist planner living estimate settings
+      const putSettings = await apiJson<{
+        plannerSettings: { living_estimate_enabled: boolean; living_estimate_ars: number | null };
+      }>(env, '/api/settings/planner', {
+        method: 'PUT',
+        body: JSON.stringify({ living_estimate_enabled: true, living_estimate_ars: 250000 }),
+      });
+      expect(putSettings.status).toBe(200);
+      expect(putSettings.data.plannerSettings).toEqual({
+        living_estimate_enabled: true,
+        living_estimate_ars: 250000,
+      });
+
+      // Bootstrap returns plannerSettings, commitments, and does NOT falsely mark Sueldo as posted in Dec
+      const boot = await apiJson<{
+        plannerSettings: { living_estimate_enabled: boolean; living_estimate_ars: number | null };
+        plannerContext: PlannerContext;
+      }>(env, '/api/bootstrap?from=2026-12-01&to=2026-12-31&basis=cash&statementMonth=2026-12');
+      expect(boot.status).toBe(200);
+      expect(boot.data.plannerSettings).toEqual({
+        living_estimate_enabled: true,
+        living_estimate_ars: 250000,
+      });
+      expect(boot.data.plannerContext.planned_commitments).toHaveLength(1);
+      expect(boot.data.plannerContext.posted_current_month_recurring_ids).toEqual([]);
+
+      // Realize commitment -> creates linked tx & marks commitment paid (plan stays open)
+      const realized = await apiJson<{
+        transaction: Transaction;
+        commitment: { id: string; status: string; paid_transaction_id: string | null };
+        plannedItem: PlannedItem;
+      }>(env, `/api/planned/${plan.id}/commitments/${commId}/realize`, {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: wallet.id,
+          amount: 360000,
+          occurred_at: '2027-01-09',
+        }),
+      });
+      expect(realized.status).toBe(201);
+      expect(realized.data.transaction.planned_item_id).toBe(plan.id);
+      expect(realized.data.commitment.status).toBe('paid');
+      expect(realized.data.commitment.paid_transaction_id).toBe(realized.data.transaction.id);
+      expect(realized.data.plannedItem.status).toBe('planned');
+
+      // Double-realize returns 409 Conflict
+      const dupRealize = await apiJson(env, `/api/planned/${plan.id}/commitments/${commId}/realize`, {
+        method: 'POST',
+        body: JSON.stringify({ account_id: wallet.id }),
+      });
+      expect(dupRealize.status).toBe(409);
+
+      // Deleting the paid transaction automatically reopens commitment to pending
+      const delTx = await apiJson(env, `/api/transactions/${realized.data.transaction.id}`, {
+        method: 'DELETE',
+      });
+      expect(delTx.status).toBe(200);
+      const listAfterDel = await apiJson<{
+        commitments: Array<{ id: string; status: string; paid_transaction_id: string | null }>;
+      }>(env, `/api/planned/${plan.id}/commitments`);
+      expect(listAfterDel.data.commitments[0].status).toBe('pending');
+      expect(listAfterDel.data.commitments[0].paid_transaction_id).toBeNull();
     });
   });
 });

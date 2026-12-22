@@ -1,4 +1,4 @@
-import { BookOpen, Keyboard, MessageSquareText } from 'lucide-react';
+import { BookOpen, Compass, Keyboard, MessageSquareText } from 'lucide-react';
 import { Modal } from './Modal';
 
 interface Props {
@@ -8,6 +8,7 @@ interface Props {
 
 const SHORTCUTS: { key: string; desc: string }[] = [
   { key: 'N', desc: 'Registrar un nuevo movimiento' },
+  { key: 'P', desc: 'Planificar un ítem nuevo (estando en Futuro)' },
   { key: 'Ctrl+V', desc: 'Pegar capturas dentro de Nuevo para sumar con IA' },
   { key: '/', desc: 'Ir a Movimientos y enfocar el buscador' },
   { key: '1 – 4', desc: 'Cambiar entre Panorama, Movimientos, Análisis y Futuro' },
@@ -69,6 +70,32 @@ export function HelpModal({ open, onClose }: Props) {
 
         <section className="rounded-xl border border-white/10 bg-[var(--bg-surface-subtle)] p-3.5">
           <div className="mb-2 flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+            <Compass className="h-4 w-4 text-[var(--filter-ink)]" aria-hidden="true" />
+            <h4>Planificador y Futuro</h4>
+          </div>
+          <ul className="space-y-1.5 leading-relaxed text-[var(--text-secondary)]">
+            <li>
+              <strong className="text-[var(--text-primary)]">Planes y pagos agendados:</strong>{' '}
+              creá presupuestos (ej. vacaciones) o ingresos esperados. Cada gasto asociado se
+              descuenta del remanente sin doble conteo, y podés agendar pagos puntuales con fecha
+              dentro del mismo plan.
+            </li>
+            <li>
+              <strong className="text-[var(--text-primary)]">Flujo por mes:</strong> muestra tu
+              saldo acumulado día a día. Tocá cualquier{' '}
+              <strong className="text-[var(--text-primary)]">Resumen TC</strong> para desplegar sus
+              compras en 1 pago, cuotas y fijos incluidos.
+            </li>
+            <li>
+              <strong className="text-[var(--text-primary)]">Ajustar supuestos:</strong> cambiá
+              cuentas base (ej. Solo reservas), modo conservador sin ingresos o activá un estimado
+              mensual de gastos diarios.
+            </li>
+          </ul>
+        </section>
+
+        <section className="rounded-xl border border-white/10 bg-[var(--bg-surface-subtle)] p-3.5">
+          <div className="mb-2 flex items-center gap-2 font-semibold text-[var(--text-primary)]">
             <MessageSquareText className="h-4 w-4 text-[var(--text-secondary)]" aria-hidden="true" />
             <h4>Bot de Telegram</h4>
           </div>
@@ -80,6 +107,7 @@ export function HelpModal({ open, onClose }: Props) {
           <p className="mt-2 text-[var(--text-muted)]">
             Comandos: <code className="text-[var(--text-subtle)]">/lote</code>,{' '}
             <code className="text-[var(--text-subtle)]">/resumen</code>,{' '}
+            <code className="text-[var(--text-subtle)]">/vencimientos</code>,{' '}
             <code className="text-[var(--text-subtle)]">/saldos</code>,{' '}
             <code className="text-[var(--text-subtle)]">/cuentas</code>,{' '}
             <code className="text-[var(--text-subtle)]">/fijos</code>,{' '}

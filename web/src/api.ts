@@ -8,9 +8,13 @@ import type {
   Category,
   FxSettingsPatch,
   FxSnapshot,
+  PlannedCommitment,
+  PlannedCommitmentInput,
+  PlannedCommitmentPatch,
   PlannedItem,
   PlannedItemInput,
   PlannedItemPatch,
+  PlannerSettings,
   RealizePlannedItemPayload,
   RecurringItem,
   Tag,
@@ -405,6 +409,69 @@ export function fetchPlannedItemTransactions(
   id: string
 ): Promise<{ transactions: Transaction[] }> {
   return apiFetch(`/api/planned/${encodeURIComponent(id)}/transactions`);
+}
+
+export function createPlannedCommitment(
+  planId: string,
+  input: PlannedCommitmentInput
+): Promise<{ commitment: PlannedCommitment }> {
+  return apiFetch(`/api/planned/${encodeURIComponent(planId)}/commitments`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updatePlannedCommitment(
+  planId: string,
+  commitmentId: string,
+  patch: PlannedCommitmentPatch
+): Promise<{ commitment: PlannedCommitment }> {
+  return apiFetch(
+    `/api/planned/${encodeURIComponent(planId)}/commitments/${encodeURIComponent(commitmentId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function deletePlannedCommitment(
+  planId: string,
+  commitmentId: string
+): Promise<{ ok: boolean }> {
+  return apiFetch(
+    `/api/planned/${encodeURIComponent(planId)}/commitments/${encodeURIComponent(commitmentId)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export function realizePlannedCommitment(
+  planId: string,
+  commitmentId: string,
+  payload: RealizePlannedItemPayload = {}
+): Promise<{
+  transaction: Transaction;
+  commitment: PlannedCommitment;
+  plannedItem: PlannedItem;
+}> {
+  return apiFetch(
+    `/api/planned/${encodeURIComponent(planId)}/commitments/${encodeURIComponent(commitmentId)}/realize`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function updatePlannerSettings(
+  patch: Partial<PlannerSettings>
+): Promise<{ plannerSettings: PlannerSettings }> {
+  return apiFetch('/api/settings/planner', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
 }
 
 export function fetchFxSettings(refresh = false): Promise<{ fx: FxSnapshot }> {

@@ -22,12 +22,18 @@ import {
   type OverdueCardAlert,
   type PaidStatementItem,
   type PayStatementInput,
+  type PlannedCommitment,
+  type PlannedCommitmentInput,
+  type PlannedCommitmentPatch,
+  type PlannedCommitmentStatus,
   type PlannedItem,
   type PlannedItemInput,
   type PlannedItemPatch,
   type PlannedItemStatus,
   type PlannedItemType,
   type PlannedLinkedTotals,
+  type PlannerSettings,
+  type ProjectedCardCharge,
   type ProjectedInstallment,
   type RealizePlannedItemInput,
   type RecurringItem,
@@ -1483,18 +1489,34 @@ export function computeMonthlyHistory(
 }
 
 export function computeFutureProjection(
-  transactions: Pick<
-    Transaction,
-    'id' | 'type' | 'amount' | 'currency' | 'account_id' | 'description' | 'installments_total' | 'first_installment_month' | 'third_party_name'
-  >[],
+  transactions: Array<
+    Pick<
+      Transaction,
+      | 'id'
+      | 'type'
+      | 'amount'
+      | 'currency'
+      | 'account_id'
+      | 'description'
+      | 'installments_total'
+      | 'first_installment_month'
+      | 'third_party_name'
+    > &
+      Partial<Pick<Transaction, 'occurred_at' | 'statement_month' | 'to_account_id' | 'to_amount'>>
+  >,
   recurringItems: RecurringItem[],
   reservasBalance: number,
   startMonth: string,
   monthsAhead = 3,
-  fxRates?: FxRatesInput
+  fxRates?: FxRatesInput,
+  accounts?: Pick<Account, 'id' | 'type' | 'currency' | 'closing_day'>[]
 ): FutureProjection {
   const refUsdRate = normalizePositiveFxRate(fxRates?.usd_to_ars);
   const refBrlRate = normalizePositiveFxRate(fxRates?.brl_to_ars);
+
+  const cardMap = new Map(
+    (accounts ?? []).filter((a) => a.type === 'credit_card').map((a) => [a.id, a])
+  );
 
   const activeRecurringArs = recurringItems.filter(
     (item) => item.active === 1 && item.type === 'expense' && item.currency === 'ARS'
@@ -1514,16 +1536,64 @@ export function computeFutureProjection(
       tx.first_installment_month !== null &&
       isValidYearMonth(tx.first_installment_month)
   );
+  const cardOnePayTxs =
+    cardMap.size > 0
+      ? transactions.filter((tx) => {
+          if (!isSupportedCurrency(tx.currency)) return false;
+          if (tx.type !== 'expense' && tx.type !== 'third_party') return false;
+          if (tx.installments_total !== null && tx.installments_total >= 2) return false;
+          const card = cardMap.get(tx.account_id);
+          return Boolean(card && tx.currency === card.currency);
+        })
+      : [];
+
+  const cardPaymentTotals = new Map<string, number>();
+  if (cardMap.size > 0) {
+    for (const tx of transactions) {
+      if (tx.type !== 'transfer' || !tx.to_account_id || !tx.statement_month) continue;
+      const card = cardMap.get(tx.to_account_id);
+      if (!card || !isValidYearMonth(tx.statement_month)) continue;
+      const toAmt = tx.to_amount;
+      const hasPositiveFx = typeof toAmt === 'number' && Number.isFinite(toAmt) && toAmt > 0;
+      if (tx.currency !== card.currency && !hasPositiveFx) continue;
+      const credited = tx.currency === card.currency ? tx.amount : toAmt!;
+      const key = `${card.id}:${tx.statement_month}`;
+      cardPaymentTotals.set(key, round2((cardPaymentTotals.get(key) ?? 0) + credited));
+    }
+  }
 
   const months: MonthProjection[] = [];
   for (let i = 0; i < monthsAhead; i++) {
     const targetMonth = addMonths(startMonth, i);
-    const installments: ProjectedInstallment[] = [];
+    const rawCardOnePay: Array<{ charge: ProjectedCardCharge; type: Transaction['type'] }> = [];
+    const rawInstallments: ProjectedInstallment[] = [];
+
+    for (const tx of cardOnePayTxs) {
+      const card = cardMap.get(tx.account_id)!;
+      const dueMonth =
+        normalizeMonth(tx.statement_month) ??
+        normalizeMonth(tx.first_installment_month) ??
+        (tx.occurred_at ? defaultCardStatementMonth(tx.occurred_at, card.closing_day) : null);
+      if (dueMonth === targetMonth) {
+        rawCardOnePay.push({
+          type: tx.type,
+          charge: {
+            transaction_id: tx.id,
+            description: tx.description,
+            account_id: tx.account_id,
+            currency: tx.currency,
+            amount: round2(tx.amount),
+            occurred_at: tx.occurred_at ?? `${targetMonth}-01`,
+            third_party_name: tx.third_party_name,
+          },
+        });
+      }
+    }
 
     for (const tx of installmentTxs) {
       const idx = monthDiff(tx.first_installment_month!, targetMonth);
       if (idx >= 0 && idx < tx.installments_total!) {
-        installments.push({
+        rawInstallments.push({
           transaction_id: tx.id,
           description: tx.description,
           account_id: tx.account_id,
@@ -1536,21 +1606,89 @@ export function computeFutureProjection(
       }
     }
 
-    const monthRecurringArs = activeRecurringArs.filter((item) => {
+    const paidCardIds = new Set<string>();
+    if (cardMap.size > 0) {
+      const dueByCard = new Map<string, number>();
+      for (const entry of rawCardOnePay) {
+        dueByCard.set(
+          entry.charge.account_id,
+          round2((dueByCard.get(entry.charge.account_id) ?? 0) + entry.charge.amount)
+        );
+      }
+      for (const inst of rawInstallments) {
+        const card = cardMap.get(inst.account_id);
+        if (card && inst.currency === card.currency) {
+          dueByCard.set(
+            card.id,
+            round2((dueByCard.get(card.id) ?? 0) + inst.installment_amount)
+          );
+        }
+      }
+      for (const card of cardMap.values()) {
+        const paid = cardPaymentTotals.get(`${card.id}:${targetMonth}`) ?? 0;
+        const due = dueByCard.get(card.id) ?? 0;
+        if (paid > 0 && due > 0 && paid >= due - 0.01) {
+          paidCardIds.add(card.id);
+        }
+      }
+    }
+
+    const activeCardOnePayEntries = rawCardOnePay.filter(
+      (entry) => !paidCardIds.has(entry.charge.account_id)
+    );
+    const cardOnePay = activeCardOnePayEntries
+      .map((entry) => entry.charge)
+      .sort(
+        (a, b) =>
+          compareAscii(b.occurred_at, a.occurred_at) ||
+          a.description.localeCompare(b.description)
+      );
+    const installments = rawInstallments.filter((inst) => !paidCardIds.has(inst.account_id));
+
+    const isRecurringIncludedForMonth = (item: RecurringItem): boolean => {
       const itemStart = normalizeMonth(item.start_month);
-      return !itemStart || targetMonth >= itemStart;
-    });
-    const monthRecurringUsd = activeRecurringUsd.filter((item) => {
-      const itemStart = normalizeMonth(item.start_month);
-      return !itemStart || targetMonth >= itemStart;
-    });
-    const monthRecurringBrl = activeRecurringBrl.filter((item) => {
-      const itemStart = normalizeMonth(item.start_month);
-      return !itemStart || targetMonth >= itemStart;
-    });
+      if (itemStart && targetMonth < itemStart) return false;
+      if (paidCardIds.has(item.account_id)) return false;
+      if (cardMap.has(item.account_id)) {
+        const needle = normalizeTextForMatch(item.name);
+        if (needle.length > 0) {
+          const tokenRegex = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(needle)}(?:$|[^a-z0-9])`);
+          const alreadyPosted = activeCardOnePayEntries.some(({ type, charge }) => {
+            if (type !== 'expense') return false;
+            if (charge.account_id !== item.account_id || charge.currency !== item.currency) {
+              return false;
+            }
+            const descNorm = normalizeTextForMatch(charge.description);
+            return descNorm === needle || tokenRegex.test(descNorm);
+          });
+          if (alreadyPosted) return false;
+        }
+      }
+      return true;
+    };
+
+    const monthRecurringArs = activeRecurringArs.filter(isRecurringIncludedForMonth);
+    const monthRecurringUsd = activeRecurringUsd.filter(isRecurringIncludedForMonth);
+    const monthRecurringBrl = activeRecurringBrl.filter(isRecurringIncludedForMonth);
     const recurringTotal = round2(monthRecurringArs.reduce((sum, item) => sum + item.amount, 0));
     const recurringUsdTotal = round2(monthRecurringUsd.reduce((sum, item) => sum + item.amount, 0));
     const recurringBrlTotal = round2(monthRecurringBrl.reduce((sum, item) => sum + item.amount, 0));
+
+    const cardOnePayArsTotal = round2(
+      cardOnePay
+        .filter((item) => item.currency === 'ARS')
+        .reduce((sum, item) => sum + item.amount, 0)
+    );
+    const cardOnePayUsdTotal = round2(
+      cardOnePay
+        .filter((item) => item.currency === 'USD')
+        .reduce((sum, item) => sum + item.amount, 0)
+    );
+    const cardOnePayBrlTotal = round2(
+      cardOnePay
+        .filter((item) => item.currency === 'BRL')
+        .reduce((sum, item) => sum + item.amount, 0)
+    );
 
     const installmentsArsTotal = round2(
       installments
@@ -1568,8 +1706,8 @@ export function computeFutureProjection(
         .reduce((sum, item) => sum + item.installment_amount, 0)
     );
 
-    const totalUsd = round2(installmentsUsdTotal + recurringUsdTotal);
-    const totalBrl = round2(installmentsBrlTotal + recurringBrlTotal);
+    const totalUsd = round2(cardOnePayUsdTotal + installmentsUsdTotal + recurringUsdTotal);
+    const totalBrl = round2(cardOnePayBrlTotal + installmentsBrlTotal + recurringBrlTotal);
     const fxEstimatedArs = round2(
       (refUsdRate !== null ? totalUsd * refUsdRate : 0) +
         (refBrlRate !== null ? totalBrl * refBrlRate : 0)
@@ -1577,6 +1715,10 @@ export function computeFutureProjection(
 
     months.push({
       month: targetMonth,
+      card_one_pay: cardOnePay,
+      card_one_pay_total_amount: cardOnePayArsTotal,
+      card_one_pay_usd_total_amount: cardOnePayUsdTotal,
+      card_one_pay_brl_total_amount: cardOnePayBrlTotal,
       installments,
       installments_total_amount: installmentsArsTotal,
       installments_usd_total_amount: installmentsUsdTotal,
@@ -1586,7 +1728,7 @@ export function computeFutureProjection(
       recurring_usd_total_amount: recurringUsdTotal,
       recurring_brl_total_amount: recurringBrlTotal,
       fx_estimated_ars: fxEstimatedArs,
-      total_committed: round2(installmentsArsTotal + recurringTotal + fxEstimatedArs),
+      total_committed: round2(cardOnePayArsTotal + installmentsArsTotal + recurringTotal + fxEstimatedArs),
     });
   }
 
@@ -1791,12 +1933,43 @@ const SQL_PLANNED_LINKED_TOTALS = `
 `;
 
 const SQL_CURRENT_MONTH_LIQUID_TXS = `
-  SELECT account_id, type, amount, currency, description, category_id, occurred_at
+  SELECT id, account_id, type, amount, currency, description, category_id, occurred_at
   FROM transactions
   WHERE type IN ('expense', 'income')
     AND account_id NOT IN (SELECT id FROM accounts WHERE type = 'credit_card')
-    AND (substr(occurred_at, 1, 7) = ? OR budget_month = ?)
+    AND substr(occurred_at, 1, 7) = ?
+    AND planned_item_id IS NULL
 `;
+
+const SQL_VARIABLE_LIVING_WINDOW_TXS = `
+  SELECT substr(occurred_at, 1, 7) AS ym, account_id, amount, currency, description, category_id
+  FROM transactions
+  WHERE type = 'expense'
+    AND planned_item_id IS NULL
+    AND (installments_total IS NULL OR installments_total <= 1)
+    AND occurred_at >= ? AND occurred_at <= ?
+`;
+
+const PLANNER_SETTINGS_KEY = 'planner_settings';
+
+function parsePlannerSettings(raw: string | null | undefined): PlannerSettings {
+  if (!raw) {
+    return { living_estimate_enabled: false, living_estimate_ars: null };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<PlannerSettings>;
+    const enabled = Boolean(parsed.living_estimate_enabled);
+    const amount =
+      typeof parsed.living_estimate_ars === 'number' &&
+      Number.isFinite(parsed.living_estimate_ars) &&
+      parsed.living_estimate_ars > 0
+        ? round2(parsed.living_estimate_ars)
+        : null;
+    return { living_estimate_enabled: enabled, living_estimate_ars: amount };
+  } catch {
+    return { living_estimate_enabled: false, living_estimate_ars: null };
+  }
+}
 
 export async function loadBootstrapSnapshot(
   db: D1Database,
@@ -1813,6 +1986,8 @@ export async function loadBootstrapSnapshot(
   tags: Tag[];
   recurringItems: RecurringItem[];
   plannedItems: PlannedItem[];
+  plannedCommitments: PlannedCommitment[];
+  plannerSettings: PlannerSettings;
   plannedLinkedRows: Array<{
     planned_item_id: string;
     currency: string;
@@ -1820,6 +1995,7 @@ export async function loadBootstrapSnapshot(
     cnt: number;
   }>;
   currentMonthLiquidTxs: Array<{
+    id: string;
     account_id: string;
     type: 'expense' | 'income';
     amount: number;
@@ -1828,6 +2004,14 @@ export async function loadBootstrapSnapshot(
     category_id: string | null;
     occurred_at: string;
   }>;
+  variableLivingWindowTxs: Array<{
+    ym: string;
+    account_id: string;
+    amount: number;
+    currency: string;
+    description: string;
+    category_id: string | null;
+  }>;
   transactions: Transaction[];
   thirdParty: { total_pending: number; by_person: ThirdPartyBalance[] };
   monthlyHistoryRows: MonthlyHistoryAggregateRow[];
@@ -1835,6 +2019,8 @@ export async function loadBootstrapSnapshot(
   const fromYm = options.from.slice(0, 7);
   const toYm = options.to.slice(0, 7);
   const currentYm = (options.today ?? todayInTimezone()).slice(0, 7);
+  const livingWindowStart = `${addMonths(currentYm, -3)}-01`;
+  const livingWindowEnd = getMonthDateRange(currentYm).end;
   const includeMonthly = options.includeMonthlyHistory !== false;
 
   const stmts: D1PreparedStatement[] = [
@@ -1861,7 +2047,12 @@ export async function loadBootstrapSnapshot(
       "SELECT * FROM planned_items ORDER BY status ASC, target_month ASC, COALESCE(target_date, target_month || '-99') ASC, created_at ASC"
     ),
     db.prepare(SQL_PLANNED_LINKED_TOTALS),
-    db.prepare(SQL_CURRENT_MONTH_LIQUID_TXS).bind(currentYm, currentYm),
+    db.prepare(SQL_CURRENT_MONTH_LIQUID_TXS).bind(currentYm),
+    db.prepare(
+      'SELECT * FROM planned_item_commitments ORDER BY status ASC, due_date ASC, created_at ASC'
+    ),
+    db.prepare(SQL_VARIABLE_LIVING_WINDOW_TXS).bind(livingWindowStart, livingWindowEnd),
+    db.prepare('SELECT value FROM app_settings WHERE key = ?').bind(PLANNER_SETTINGS_KEY),
   ];
 
   if (includeMonthly) {
@@ -1899,6 +2090,7 @@ export async function loadBootstrapSnapshot(
     cnt: number;
   }>;
   const currentMonthLiquidTxs = (results[11].results ?? []) as Array<{
+    id: string;
     account_id: string;
     type: 'expense' | 'income';
     amount: number;
@@ -1907,8 +2099,19 @@ export async function loadBootstrapSnapshot(
     category_id: string | null;
     occurred_at: string;
   }>;
+  const plannedCommitments = (results[12].results ?? []) as PlannedCommitment[];
+  const variableLivingWindowTxs = (results[13].results ?? []) as Array<{
+    ym: string;
+    account_id: string;
+    amount: number;
+    currency: string;
+    description: string;
+    category_id: string | null;
+  }>;
+  const settingsRows = (results[14].results ?? []) as Array<{ value: string }>;
+  const plannerSettings = parsePlannerSettings(settingsRows[0]?.value);
   const monthlyHistoryRows = includeMonthly
-    ? ((results[12].results ?? []) as MonthlyHistoryAggregateRow[])
+    ? ((results[15].results ?? []) as MonthlyHistoryAggregateRow[])
     : [];
 
   return {
@@ -1918,8 +2121,11 @@ export async function loadBootstrapSnapshot(
     tags: (results[2].results ?? []) as Tag[],
     recurringItems: (results[3].results ?? []) as RecurringItem[],
     plannedItems,
+    plannedCommitments,
+    plannerSettings,
     plannedLinkedRows,
     currentMonthLiquidTxs,
+    variableLivingWindowTxs,
     transactions,
     thirdParty,
     monthlyHistoryRows,
@@ -3405,6 +3611,12 @@ export async function updateTransaction(
 }
 
 export async function deleteTransaction(db: D1Database, id: string): Promise<boolean> {
+  await db
+    .prepare(
+      "UPDATE planned_item_commitments SET status = 'pending', paid_transaction_id = NULL WHERE paid_transaction_id = ?"
+    )
+    .bind(id)
+    .run();
   const res = await db.prepare('DELETE FROM transactions WHERE id = ?').bind(id).run();
   return (res.meta.changes ?? 0) > 0;
 }
@@ -3761,9 +3973,10 @@ export async function getFutureProjection(
   const [txRes, recurring, accounts] = await Promise.all([
     db
       .prepare(
-        `SELECT id, type, amount, currency, account_id, description, installments_total, first_installment_month, third_party_name
+        `SELECT id, type, amount, currency, account_id, to_account_id, to_amount, description, occurred_at, statement_month, installments_total, first_installment_month, third_party_name
          FROM transactions
-         WHERE installments_total IS NOT NULL AND installments_total >= 2`
+         WHERE (installments_total IS NOT NULL AND installments_total >= 2)
+            OR ${SQL_CARD_TX_PREDICATE}`
       )
       .all<
         Pick<
@@ -3773,7 +3986,11 @@ export async function getFutureProjection(
           | 'amount'
           | 'currency'
           | 'account_id'
+          | 'to_account_id'
+          | 'to_amount'
           | 'description'
+          | 'occurred_at'
+          | 'statement_month'
           | 'installments_total'
           | 'first_installment_month'
           | 'third_party_name'
@@ -3790,7 +4007,8 @@ export async function getFutureProjection(
     reservas,
     startMonth,
     monthsAhead,
-    fxRates
+    fxRates,
+    accounts
   );
 }
 
@@ -4229,4 +4447,324 @@ export async function realizePlannedItem(
   if (!updated) throw new Error('No se pudo actualizar el ítem planeado');
 
   return { transaction: tx, plannedItem: updated };
+}
+
+// ---------- Planned Item Commitments & Planner Settings ----------
+
+export async function listPlannedCommitments(
+  db: D1Database,
+  plannedItemId?: string
+): Promise<PlannedCommitment[]> {
+  if (plannedItemId) {
+    const res = await db
+      .prepare(
+        'SELECT * FROM planned_item_commitments WHERE planned_item_id = ? ORDER BY status ASC, due_date ASC, created_at ASC'
+      )
+      .bind(plannedItemId)
+      .all<PlannedCommitment>();
+    return res.results ?? [];
+  }
+  const res = await db
+    .prepare(
+      'SELECT * FROM planned_item_commitments ORDER BY status ASC, due_date ASC, created_at ASC'
+    )
+    .all<PlannedCommitment>();
+  return res.results ?? [];
+}
+
+export async function getPlannedCommitmentById(
+  db: D1Database,
+  plannedItemId: string,
+  commitmentId: string
+): Promise<PlannedCommitment | null> {
+  return db
+    .prepare(
+      'SELECT * FROM planned_item_commitments WHERE id = ? AND planned_item_id = ?'
+    )
+    .bind(commitmentId, plannedItemId)
+    .first<PlannedCommitment>();
+}
+
+export async function createPlannedCommitment(
+  db: D1Database,
+  plannedItemId: string,
+  input: PlannedCommitmentInput
+): Promise<PlannedCommitment | null> {
+  const plan = await getPlannedItemById(db, plannedItemId);
+  if (!plan) return null;
+
+  const label = typeof input.label === 'string' ? input.label.trim().slice(0, 80) : '';
+  if (!label) {
+    throw new ValidationError('El detalle del pago agendado es obligatorio');
+  }
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ValidationError('El monto debe ser mayor a 0');
+  }
+  const currency = normalizeCurrency(input.currency, plan.currency);
+  if (!currency) {
+    throw new ValidationError(`Moneda inválida. Soportadas: ${SUPPORTED_CURRENCIES.join(', ')}`);
+  }
+  const dueDate = typeof input.due_date === 'string' ? input.due_date.trim() : '';
+  if (!isValidIsoDate(dueDate)) {
+    throw new ValidationError('due_date inválida (formato esperado YYYY-MM-DD)');
+  }
+
+  const id = shortId();
+  const createdAt = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO planned_item_commitments (
+        id, planned_item_id, label, amount, currency, due_date, status, paid_transaction_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?)`
+    )
+    .bind(id, plannedItemId, label, round2(amount), currency, dueDate, createdAt)
+    .run();
+
+  const row = await getPlannedCommitmentById(db, plannedItemId, id);
+  if (!row) throw new Error('No se pudo crear el pago agendado');
+  return row;
+}
+
+export async function updatePlannedCommitment(
+  db: D1Database,
+  plannedItemId: string,
+  commitmentId: string,
+  patch: PlannedCommitmentPatch
+): Promise<PlannedCommitment | null> {
+  const existing = await getPlannedCommitmentById(db, plannedItemId, commitmentId);
+  if (!existing) return null;
+
+  const nextLabel =
+    patch.label !== undefined ? patch.label.trim().slice(0, 80) : existing.label;
+  if (!nextLabel) {
+    throw new ValidationError('El detalle del pago agendado es obligatorio');
+  }
+
+  const nextAmount = patch.amount !== undefined ? Number(patch.amount) : existing.amount;
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    throw new ValidationError('El monto debe ser mayor a 0');
+  }
+
+  const nextCurrency =
+    patch.currency !== undefined ? normalizeCurrency(patch.currency) : existing.currency;
+  if (!nextCurrency) {
+    throw new ValidationError(`Moneda inválida. Soportadas: ${SUPPORTED_CURRENCIES.join(', ')}`);
+  }
+
+  const nextDueDate =
+    patch.due_date !== undefined ? patch.due_date.trim() : existing.due_date;
+  if (!isValidIsoDate(nextDueDate)) {
+    throw new ValidationError('due_date inválida (formato esperado YYYY-MM-DD)');
+  }
+
+  const nextStatus: PlannedCommitmentStatus =
+    patch.status !== undefined
+      ? patch.status === 'pending' || patch.status === 'paid'
+        ? patch.status
+        : (() => {
+            throw new ValidationError('Estado inválido (pending o paid)');
+          })()
+      : existing.status;
+
+  let nextPaidTxId =
+    patch.paid_transaction_id !== undefined
+      ? patch.paid_transaction_id
+      : existing.paid_transaction_id;
+  if (nextStatus === 'pending') {
+    nextPaidTxId = null;
+  }
+
+  await db
+    .prepare(
+      `UPDATE planned_item_commitments
+       SET label = ?, amount = ?, currency = ?, due_date = ?, status = ?, paid_transaction_id = ?
+       WHERE id = ? AND planned_item_id = ?`
+    )
+    .bind(
+      nextLabel,
+      round2(nextAmount),
+      nextCurrency,
+      nextDueDate,
+      nextStatus,
+      nextPaidTxId,
+      commitmentId,
+      plannedItemId
+    )
+    .run();
+
+  return getPlannedCommitmentById(db, plannedItemId, commitmentId);
+}
+
+export async function deletePlannedCommitment(
+  db: D1Database,
+  plannedItemId: string,
+  commitmentId: string
+): Promise<boolean> {
+  const res = await db
+    .prepare('DELETE FROM planned_item_commitments WHERE id = ? AND planned_item_id = ?')
+    .bind(commitmentId, plannedItemId)
+    .run();
+  return (res.meta.changes ?? 0) > 0;
+}
+
+export async function realizePlannedCommitment(
+  db: D1Database,
+  plannedItemId: string,
+  commitmentId: string,
+  input: RealizePlannedItemInput = {},
+  tz = 'America/Argentina/Buenos_Aires'
+): Promise<{
+  transaction: Transaction;
+  commitment: PlannedCommitment;
+  plannedItem: PlannedItem;
+} | null> {
+  const [plan, commitment] = await Promise.all([
+    getPlannedItemById(db, plannedItemId),
+    getPlannedCommitmentById(db, plannedItemId, commitmentId),
+  ]);
+  if (!plan || !commitment) return null;
+  if (commitment.status === 'paid') {
+    throw new ConflictError('Este pago agendado ya fue marcado como registrado');
+  }
+
+  let accountId =
+    input.account_id && input.account_id.trim() ? input.account_id.trim() : plan.account_id;
+  if (!accountId) {
+    const fallback = await db
+      .prepare(
+        `SELECT id FROM accounts
+         WHERE type != 'credit_card' AND currency = ?
+         ORDER BY is_default DESC, created_at ASC
+         LIMIT 1`
+      )
+      .bind(commitment.currency)
+      .first<{ id: string }>();
+    if (fallback) {
+      accountId = fallback.id;
+    } else {
+      throw new ValidationError('Seleccioná una cuenta para registrar el movimiento real');
+    }
+  }
+
+  const targetAcc = await db
+    .prepare('SELECT * FROM accounts WHERE id = ?')
+    .bind(accountId)
+    .first<Account>();
+  if (!targetAcc) {
+    throw new ValidationError('La cuenta seleccionada no existe');
+  }
+  if (plan.type === 'income' && targetAcc.type === 'credit_card') {
+    throw new ValidationError('Un ingreso no puede registrarse en una tarjeta de crédito');
+  }
+
+  const amount = input.amount !== undefined ? Number(input.amount) : commitment.amount;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ValidationError('El monto debe ser mayor a 0');
+  }
+
+  const occurredAt =
+    input.occurred_at && input.occurred_at.trim()
+      ? input.occurred_at.trim()
+      : todayInTimezone(tz);
+  if (!isValidIsoDate(occurredAt)) {
+    throw new ValidationError('Fecha inválida (formato esperado YYYY-MM-DD)');
+  }
+
+  const description =
+    input.description && input.description.trim()
+      ? input.description.trim()
+      : `${plan.name} · ${commitment.label}`;
+
+  const tx = await createTransaction(db, {
+    type: plan.type,
+    amount: round2(amount),
+    currency: input.currency && input.currency.trim() ? input.currency : targetAcc.currency,
+    account_id: targetAcc.id,
+    category_id: input.category_id !== undefined ? input.category_id : plan.category_id,
+    description,
+    occurred_at: occurredAt,
+    source: 'web',
+    budget_month: input.budget_month ?? null,
+    statement_month: input.statement_month ?? null,
+    installments_total: input.installments_total ?? null,
+    first_installment_month: input.first_installment_month ?? null,
+    planned_item_id: plan.id,
+    tags: input.tags ?? [],
+  });
+
+  await db
+    .prepare(
+      "UPDATE planned_item_commitments SET status = 'paid', paid_transaction_id = ? WHERE id = ? AND planned_item_id = ?"
+    )
+    .bind(tx.id, commitmentId, plannedItemId)
+    .run();
+
+  if (input.close_plan === true) {
+    await db
+      .prepare("UPDATE planned_items SET status = 'completed' WHERE id = ?")
+      .bind(plannedItemId)
+      .run();
+  }
+
+  const [updatedCommitment, updatedPlan] = await Promise.all([
+    getPlannedCommitmentById(db, plannedItemId, commitmentId),
+    getPlannedItemById(db, plannedItemId),
+  ]);
+  if (!updatedCommitment || !updatedPlan) {
+    throw new Error('No se pudo actualizar el pago agendado');
+  }
+
+  return { transaction: tx, commitment: updatedCommitment, plannedItem: updatedPlan };
+}
+
+export async function getPlannerSettings(db: D1Database): Promise<PlannerSettings> {
+  const row = await db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .bind(PLANNER_SETTINGS_KEY)
+    .first<{ value: string }>();
+  return parsePlannerSettings(row?.value);
+}
+
+export async function savePlannerSettings(
+  db: D1Database,
+  patch: Partial<PlannerSettings>
+): Promise<PlannerSettings> {
+  const current = await getPlannerSettings(db);
+  const nextEnabled =
+    patch.living_estimate_enabled !== undefined
+      ? Boolean(patch.living_estimate_enabled)
+      : current.living_estimate_enabled;
+
+  let nextAmount = current.living_estimate_ars;
+  if (patch.living_estimate_ars !== undefined) {
+    if (patch.living_estimate_ars === null) {
+      nextAmount = null;
+    } else if (
+      typeof patch.living_estimate_ars !== 'number' ||
+      !Number.isFinite(patch.living_estimate_ars) ||
+      patch.living_estimate_ars <= 0 ||
+      patch.living_estimate_ars >= 1_000_000_000
+    ) {
+      throw new ValidationError('El gasto mensual estimado debe ser un número mayor a 0');
+    } else {
+      nextAmount = round2(patch.living_estimate_ars);
+    }
+  }
+
+  const next: PlannerSettings = {
+    living_estimate_enabled: nextEnabled,
+    living_estimate_ars: nextAmount,
+  };
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .bind(PLANNER_SETTINGS_KEY, JSON.stringify(next), now)
+    .run();
+
+  return next;
 }

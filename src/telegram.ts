@@ -888,15 +888,30 @@ async function handleCommand(env: Env, chatId: number, command: string): Promise
     }
 
     for (const m of proj.months) {
-      const totalUsd = m.recurring_usd_total_amount + m.installments_usd_total_amount;
-      const totalBrl = m.recurring_brl_total_amount + m.installments_brl_total_amount;
+      const totalUsd =
+        m.card_one_pay_usd_total_amount +
+        m.recurring_usd_total_amount +
+        m.installments_usd_total_amount;
+      const totalBrl =
+        m.card_one_pay_brl_total_amount +
+        m.recurring_brl_total_amount +
+        m.installments_brl_total_amount;
+      const onePayPart =
+        m.card_one_pay_total_amount > 0
+          ? `1 pago TC ${formatCurrency(m.card_one_pay_total_amount, defaultCurrency)} + `
+          : '';
       const usdPart =
         totalUsd > 0 ? ` + ${formatCurrency(totalUsd, 'USD')}` : '';
       const brlPart =
         totalBrl > 0 ? ` + ${formatCurrency(totalBrl, 'BRL')}` : '';
       lines.push(
-        `📅 <b>${m.month}:</b> ${formatCurrency(m.total_committed, defaultCurrency)} <i>(Cuotas ${formatCurrency(m.installments_total_amount, defaultCurrency)} + Fijos ${formatCurrency(m.recurring_total_amount, defaultCurrency)}${usdPart}${brlPart})</i>`
+        `📅 <b>${m.month}:</b> ${formatCurrency(m.total_committed, defaultCurrency)} <i>(${onePayPart}Cuotas ${formatCurrency(m.installments_total_amount, defaultCurrency)} + Fijos ${formatCurrency(m.recurring_total_amount, defaultCurrency)}${usdPart}${brlPart})</i>`
       );
+      for (const charge of m.card_one_pay.slice(0, 5)) {
+        lines.push(
+          `   • ${escapeHtml(charge.description)} (1 pago TC): ${formatCurrency(charge.amount, charge.currency)}`
+        );
+      }
       for (const inst of m.installments.slice(0, 5)) {
         lines.push(
           `   • ${escapeHtml(inst.description)} (${inst.installment_number}/${inst.installments_total}): ${formatCurrency(inst.installment_amount, inst.currency)}`

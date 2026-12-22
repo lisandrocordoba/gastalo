@@ -301,8 +301,15 @@ export function PlannedItemModal({
               type="button"
               role="radio"
               aria-checked={!isIncome}
+              tabIndex={!isIncome ? 0 : -1}
               onClick={() => handleTypeChange('expense')}
-              className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  handleTypeChange('income');
+                }
+              }}
+              className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold transition sm:min-h-[36px] ${
                 !isIncome
                   ? 'bg-[#171b22] text-[#f3f5f8] shadow-sm'
                   : 'text-[#8b95a7] hover:text-[#d3dae6]'
@@ -314,8 +321,15 @@ export function PlannedItemModal({
               type="button"
               role="radio"
               aria-checked={isIncome}
+              tabIndex={isIncome ? 0 : -1}
               onClick={() => handleTypeChange('income')}
-              className={`min-h-[36px] rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  handleTypeChange('expense');
+                }
+              }}
+              className={`min-h-[40px] rounded-lg px-3 py-1.5 text-xs font-semibold transition sm:min-h-[36px] ${
                 isIncome
                   ? 'bg-emerald-400/15 text-[#34d399]'
                   : 'text-[#8b95a7] hover:text-[#d3dae6]'
@@ -393,7 +407,7 @@ export function PlannedItemModal({
             </p>
           )}
 
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div>
               <label htmlFor={monthId} className="mb-1 block text-xs font-medium text-[#a1a9b8]">
                 Mes estimado
@@ -402,6 +416,8 @@ export function PlannedItemModal({
                 id={monthId}
                 type="month"
                 required
+                aria-invalid={Boolean(error && !/^\d{4}-\d{2}$/.test(targetMonth))}
+                aria-describedby={error ? errorId : undefined}
                 value={targetMonth}
                 onChange={(e) => handleMonthChange(e.target.value)}
                 className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
@@ -415,6 +431,8 @@ export function PlannedItemModal({
               <input
                 id={dateId}
                 type="date"
+                aria-invalid={Boolean(error && targetDate && !/^\d{4}-\d{2}-\d{2}$/.test(targetDate))}
+                aria-describedby={error ? errorId : undefined}
                 value={targetDate}
                 onChange={(e) => handleDateChange(e.target.value)}
                 className="min-h-[40px] w-full rounded-xl border border-white/12 bg-[#0b0d10] px-2.5 py-2 text-xs text-[#f3f5f8] focus:border-[var(--filter-accent)]"
@@ -453,12 +471,12 @@ export function PlannedItemModal({
               type="button"
               onClick={() => setShowDetails((v) => !v)}
               aria-expanded={showDetails}
-              className="inline-flex min-h-[32px] items-center gap-1 text-xs font-medium text-[#a1a9b8] hover:text-[#f3f5f8]"
+              className="inline-flex min-h-[38px] items-center gap-1 text-xs font-medium text-[#a1a9b8] hover:text-[#f3f5f8] sm:min-h-[32px]"
             >
               {showDetails ? (
-                <ChevronUp className="h-3.5 w-3.5" />
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               {showDetails ? 'Ocultar detalles' : 'Cuenta sugerida o notas (opcional)'}
             </button>
@@ -554,7 +572,7 @@ export function PlannedItemModal({
                 }}
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-400/10 px-3 py-2 text-xs font-medium text-[#f87171] hover:bg-rose-400/20 disabled:opacity-50"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Eliminar
               </button>
             ) : (

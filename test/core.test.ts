@@ -3211,6 +3211,29 @@ describe('liquidity planner & simulator (computePlannerContext + computeLiquidit
     // Card statements in 3m horizon (Dec, Jan, Feb): 265k + 415k + 160k = 840k
     expect(plan.card_statements_total_ars).toBe(840000);
 
+    // Card statement structured breakdown includes 1-pay (incl. third-party), installments and unposted recurring
+    const janCardStmt = ctx.upcoming_card_statements.find(
+      (s) => s.account_id === 'card_ars' && s.statement_month === '2027-01'
+    )!;
+    expect(janCardStmt.breakdown).toEqual([
+      { kind: 'one_pay', label: 'Vuelos 1 pago', amount: 300000 },
+      {
+        kind: 'one_pay',
+        label: 'Pasaje tercero',
+        amount: 50000,
+        is_third_party: true,
+        third_party_name: 'Tercero A',
+      },
+      {
+        kind: 'installment',
+        label: 'Electrodomestico',
+        amount: 50000,
+        installment_number: 2,
+        installments_total: 6,
+      },
+      { kind: 'recurring', label: 'Streaming', amount: 15000 },
+    ]);
+
     // Beyond horizon (Mar, Apr, May): 3 statements * (50k inst + 15k Streaming) = 195k
     expect(plan.beyond_horizon_card_count).toBe(3);
     expect(plan.beyond_horizon_card_ars).toBe(195000);
@@ -3578,5 +3601,435 @@ describe('liquidity planner & simulator (computePlannerContext + computeLiquidit
     expect(be.planned_evaluations[0].over_budget_ars).toBe(0);
     expect(be.planned_evaluations[0].progress_pct).toBeNull();
     expect(fe.planned_evaluations[0]).toEqual(be.planned_evaluations[0]);
+  });
+
+  it('uses strict occurred_at for recurring cashflow, keeps unpaid undated liquid expenses, supports scheduled plan commitments, and deducts living estimate cleanly (backend + web parity)', () => {
+    const today = '2026-12-21';
+    const recurring: RecurringItem[] = [
+      {
+        id: 'rec_sueldo',
+        name: 'Sueldo',
+        type: 'income',
+        amount: 1800000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        category_id: 'sueldo',
+        day_of_month: 30,
+        start_month: '2026-12',
+        active: 1,
+        created_at: '2026-12-01',
+      },
+      {
+        id: 'rec_pelu',
+        name: 'Peluqueria',
+        type: 'expense',
+        amount: 20000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        category_id: 'cuidado_personal',
+        day_of_month: null,
+        start_month: '2026-12',
+        active: 1,
+        created_at: '2026-12-01',
+      },
+      {
+        id: 'rec_wifi',
+        name: 'Wifi hogar',
+        type: 'expense',
+        amount: 35000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        category_id: 'servicios',
+        day_of_month: null,
+        start_month: '2026-12',
+        active: 1,
+        created_at: '2026-12-01',
+      },
+    ];
+
+    const planned: PlannedItem[] = [
+      makePlanned({
+        id: 'p_aguinaldo',
+        name: 'Aguinaldo',
+        type: 'income',
+        amount: 475000,
+        target_month: '2026-12',
+        target_date: '2026-12-11',
+      }),
+      makePlanned({
+        id: 'p_trip',
+        name: 'Viaje Verano 2027',
+        type: 'expense',
+        amount: 2000000,
+        target_month: '2027-03',
+      }),
+    ];
+
+    const commitments = [
+      {
+        id: 'c_hotel2',
+        planned_item_id: 'p_trip',
+        label: 'Hotel 2 (TC prestada)',
+        amount: 350000,
+        currency: 'ARS' as const,
+        due_date: '2027-01-09',
+        status: 'pending' as const,
+        paid_transaction_id: null,
+        created_at: '2026-12-20',
+      },
+    ];
+
+    const txs: Transaction[] = [
+      // Prior month salary with budget_month = 2026-12 MUST NOT suppress Dec 30 Sueldo!
+      makeTx({
+        id: 'tx_nov_sal',
+        type: 'income',
+        amount: 950000,
+        account_id: 'wallet_ars',
+        category_id: 'sueldo',
+        description: 'Sueldo',
+        occurred_at: '2026-11-26',
+        budget_month: '2026-12',
+      }),
+      // Plan-linked Aguinaldo in category 'sueldo' MUST NOT suppress Sueldo either!
+      makeTx({
+        id: 'tx_agui',
+        type: 'income',
+        amount: 475000,
+        account_id: 'wallet_ars',
+        category_id: 'sueldo',
+        description: 'Aguinaldo',
+        occurred_at: '2026-12-16',
+        planned_item_id: 'p_aguinaldo',
+      }),
+      // Peluqueria already paid in Dec -> matched & excluded from Dec pending expenses
+      makeTx({
+        id: 'tx_pelu',
+        type: 'expense',
+        amount: 23000,
+        account_id: 'wallet_ars',
+        category_id: 'cuidado_personal',
+        description: 'peluqueria',
+        occurred_at: '2026-12-04',
+      }),
+      // Hotel 1 paid in Dec linked to p_trip (439k) -> excluded from variable living spend!
+      makeTx({
+        id: 'tx_hotel1',
+        type: 'expense',
+        amount: 439000,
+        account_id: 'wallet_ars',
+        category_id: 'viajes',
+        description: 'Hotel 1 PIX',
+        occurred_at: '2026-12-10',
+        planned_item_id: 'p_trip',
+      }),
+      // Variable spending in prior months (Oct 180k, Nov 220k -> avg 200k) and Dec (80k)
+      makeTx({
+        id: 'tx_var_oct',
+        type: 'expense',
+        amount: 180000,
+        account_id: 'wallet_ars',
+        category_id: 'supermercado',
+        description: 'Super octubre',
+        occurred_at: '2026-10-12',
+      }),
+      makeTx({
+        id: 'tx_var_nov',
+        type: 'expense',
+        amount: 220000,
+        account_id: 'wallet_ars',
+        category_id: 'supermercado',
+        description: 'Super noviembre',
+        occurred_at: '2026-11-12',
+      }),
+      makeTx({
+        id: 'tx_var_dec',
+        type: 'expense',
+        amount: 80000,
+        account_id: 'wallet_ars',
+        category_id: 'supermercado',
+        description: 'Super diciembre',
+        occurred_at: '2026-12-12',
+      }),
+    ];
+
+    const accountsWithBal = computeAccountBalances(baseAccounts, txs);
+    const ctx = computePlannerContext({
+      accounts: baseAccounts,
+      accountsWithBalances: accountsWithBal,
+      transactions: txs,
+      recurringItems: recurring,
+      plannedItems: planned,
+      plannedCommitments: commitments,
+      thirdPartyPendingArs: 50000,
+      fxRates: { usd_to_ars: 1200, brl_to_ars: 210 },
+      today,
+    });
+
+    // Only rec_pelu matched in Dec; rec_sueldo (Dec 30) and rec_wifi (unpaid undated) did NOT match!
+    expect(ctx.posted_current_month_recurring_ids).toEqual(['rec_pelu']);
+    expect(ctx.matched_current_month_recurring).toHaveLength(1);
+    expect(ctx.matched_current_month_recurring?.[0].matched_occurred_at).toBe('2026-12-04');
+    expect(ctx.suggested_living_estimate_ars).toBe(200000);
+    expect(ctx.suggested_living_months_count).toBe(2);
+    expect(ctx.current_month_variable_spent_ars).toBe(80000);
+    expect(ctx.third_party_pending_ars).toBe(50000);
+
+    // 3-month horizon (Dec, Jan, Feb) with living estimate ON (200k/mo):
+    const opts3m = {
+      today,
+      horizonMonths: 3 as const,
+      includeRecurringIncomes: true,
+      livingEstimateEnabled: true,
+      livingEstimateArs: 200000,
+      fxRates: { usd_to_ars: 1200, brl_to_ars: 210 },
+      fx: { usd_to_ars: 1200, brl_to_ars: 210 },
+    };
+    const be3 = computeLiquidityPlan(accountsWithBal, recurring, planned, ctx, opts3m);
+    const fe3 = webComputeLiquidityPlan(accountsWithBal, recurring, planned, ctx, opts3m);
+
+    // Dec 30 + Jan 30 + Feb 28 Sueldo = 5,400,000 (Dec Sueldo IS included!)
+    expect(be3.recurring_incomes_total_ars).toBe(5400000);
+    // Unpaid undated Wifi IS included in Dec (35k) + Jan (35k+20k) + Feb (35k+20k) = 145k
+    expect(be3.recurring_expenses_total_ars).toBe(145000);
+    // Hotel 2 scheduled commitment (350k on 2027-01-09) appears in 3m horizon; floating 1,211,000 (Mar 2027) is beyond 3m!
+    expect(be3.planned_expenses_remaining_ars).toBe(350000);
+    expect(be3.beyond_horizon_planned_count).toBe(1);
+    expect(be3.beyond_horizon_planned_ars).toBe(1211000);
+    // Living estimate: Dec remaining (200k - 80k = 120k) + Jan (200k) + Feb (200k) = 520k
+    expect(be3.living_estimate_total_ars).toBe(520000);
+    // Current month outflows = Wifi (35k) + Dec living remaining (120k) = 155k
+    expect(be3.current_month_outflows_ars).toBe(155000);
+    expect(be3.monthly_groups.map((g) => g.month)).toEqual(['2026-12', '2027-01', '2027-02']);
+    expect(be3.monthly_groups[2].closing_balance_ars).toBe(be3.projected_with_plan_ars);
+    expect(fe3).toEqual(be3);
+
+    // 6-month horizon includes BOTH Hotel 2 (Jan 9: 350k) AND floating remainder (Mar 2027: 1,211k) = 1,561k!
+    const be6 = computeLiquidityPlan(accountsWithBal, recurring, planned, ctx, {
+      ...opts3m,
+      horizonMonths: 6,
+    });
+    expect(be6.planned_expenses_remaining_ars).toBe(1561000);
+    expect(be6.beyond_horizon_planned_count).toBe(0);
+    expect(be6.beyond_horizon_planned_ars).toBe(0);
+  });
+
+  it('includes 1-pago credit card purchases in computeFutureProjection, deduplicates posted card recurrings, and skips paid statements', () => {
+    const accounts: Account[] = [
+      {
+        id: 'wallet_ars',
+        name: 'Billetera',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 500000,
+        closing_day: null,
+        due_day: null,
+        is_default: 1,
+        color: '#22c55e',
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_ars',
+        name: 'Tarjeta ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        closing_day: 25,
+        due_day: 9,
+        is_default: 0,
+        color: '#a855f7',
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_usd',
+        name: 'Tarjeta USD',
+        type: 'credit_card',
+        currency: 'USD',
+        initial_balance: 0,
+        closing_day: 25,
+        due_day: 9,
+        is_default: 0,
+        color: '#3b82f6',
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_paid',
+        name: 'Tarjeta Prepaga',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        closing_day: 25,
+        due_day: 9,
+        is_default: 0,
+        color: '#f59e0b',
+        created_at: '2026-01-01',
+      },
+    ];
+
+    const txs: Transaction[] = [
+      // 1-pago ARS with explicit statement_month = 2027-01
+      makeTx({
+        id: 'tx_gift_1pay',
+        type: 'expense',
+        amount: 16000,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        description: 'Regalo juego',
+        occurred_at: '2026-12-16',
+        statement_month: '2027-01',
+      }),
+      // 1-pago ARS without explicit statement_month: occurred Dec 10 (<= closing 25) -> 2027-01
+      makeTx({
+        id: 'tx_cinema_1pay',
+        type: 'expense',
+        amount: 24500,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        description: 'Entradas cine',
+        occurred_at: '2026-12-10',
+      }),
+      // 1-pago ARS after closing_day (Dec 28 > 25) -> 2027-02
+      makeTx({
+        id: 'tx_after_close',
+        type: 'expense',
+        amount: 10000,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        description: 'Compra fin de año',
+        occurred_at: '2026-12-28',
+      }),
+      // 3-installment purchase starting 2027-01
+      makeTx({
+        id: 'tx_gift_3q',
+        type: 'expense',
+        amount: 30000,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        description: 'Regalo cuotas',
+        occurred_at: '2026-12-16',
+        installments_total: 3,
+        first_installment_month: '2027-01',
+      }),
+      // Already-posted USD card recurring for 2027-01 (must NOT be double-counted with recurring!)
+      makeTx({
+        id: 'tx_stream_usd',
+        type: 'expense',
+        amount: 5,
+        currency: 'USD',
+        account_id: 'card_usd',
+        description: 'Streaming Pro',
+        occurred_at: '2026-12-05',
+        statement_month: '2027-01',
+      }),
+      // Extra 1-pago USD charge for 2027-01
+      makeTx({
+        id: 'tx_domain_usd',
+        type: 'expense',
+        amount: 7,
+        currency: 'USD',
+        account_id: 'card_usd',
+        description: 'Dominio anual',
+        occurred_at: '2026-12-12',
+        statement_month: '2027-01',
+      }),
+      // Card whose 2027-01 statement is already fully paid
+      makeTx({
+        id: 'tx_prepaid_charge',
+        type: 'expense',
+        amount: 12000,
+        currency: 'ARS',
+        account_id: 'card_paid',
+        description: 'Cargo adelantado',
+        occurred_at: '2026-12-02',
+        statement_month: '2027-01',
+      }),
+      makeTx({
+        id: 'tx_prepaid_pay',
+        type: 'transfer',
+        amount: 12000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'card_paid',
+        description: 'Pago adelantado Ene',
+        occurred_at: '2026-12-18',
+        statement_month: '2027-01',
+      }),
+    ];
+
+    const recurring: RecurringItem[] = [
+      {
+        id: 'rec_stream_usd',
+        name: 'Streaming Pro',
+        type: 'expense',
+        amount: 5,
+        currency: 'USD',
+        account_id: 'card_usd',
+        category_id: 'suscripciones',
+        day_of_month: 5,
+        start_month: '2027-01',
+        active: 1,
+        created_at: '2026-11-01',
+      },
+      {
+        id: 'rec_wifi',
+        name: 'Internet hogar',
+        type: 'expense',
+        amount: 35000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        category_id: 'servicios',
+        day_of_month: 10,
+        start_month: '2027-01',
+        active: 1,
+        created_at: '2026-11-01',
+      },
+    ];
+
+    const proj = computeFutureProjection(
+      txs,
+      recurring,
+      100000,
+      '2027-01',
+      2,
+      { usd_to_ars: 1500 },
+      accounts
+    );
+
+    const jan = proj.months[0];
+    const feb = proj.months[1];
+
+    // Jan 2027:
+    // - 1-pago ARS: 16,000 + 24,500 = 40,500 (excludes paid card_paid 12,000 and after-close 10,000)
+    // - 1-pago USD: 5 (Streaming Pro) + 7 (Dominio anual) = 12 USD
+    // - Installments ARS: 10,000
+    // - Recurring ARS: 35,000 (Internet hogar)
+    // - Recurring USD: 0 (Streaming Pro already posted as 1-pago -> deduplicated!)
+    // - FX estimated ARS: 12 * 1500 = 18,000
+    // - Total committed: 40,500 + 10,000 + 35,000 + 18,000 = 103,500
+    expect(jan.card_one_pay.map((c) => c.transaction_id).sort()).toEqual([
+      'tx_cinema_1pay',
+      'tx_domain_usd',
+      'tx_gift_1pay',
+      'tx_stream_usd',
+    ]);
+    expect(jan.card_one_pay_total_amount).toBe(40500);
+    expect(jan.card_one_pay_usd_total_amount).toBe(12);
+    expect(jan.installments_total_amount).toBe(10000);
+    expect(jan.recurring.map((r) => r.id)).toEqual(['rec_wifi']);
+    expect(jan.recurring_usd_total_amount).toBe(0);
+    expect(jan.fx_estimated_ars).toBe(18000);
+    expect(jan.total_committed).toBe(103500);
+    expect(proj.next_month_coverage_delta).toBe(-3500);
+
+    // Feb 2027:
+    // - 1-pago ARS: 10,000 (after closing_day)
+    // - Installments ARS: 10,000
+    // - Recurring: Internet hogar (35,000 ARS) + Streaming Pro (5 USD -> 7,500 ARS)
+    // - Total committed: 10,000 + 10,000 + 35,000 + 7,500 = 62,500
+    expect(feb.card_one_pay.map((c) => c.transaction_id)).toEqual(['tx_after_close']);
+    expect(feb.card_one_pay_total_amount).toBe(10000);
+    expect(feb.recurring.map((r) => r.id).sort()).toEqual(['rec_stream_usd', 'rec_wifi']);
+    expect(feb.fx_estimated_ars).toBe(7500);
+    expect(feb.total_committed).toBe(62500);
   });
 });
