@@ -26,8 +26,14 @@ DEFAULT_CURRENCY = "ARS" # Monedas soportadas: ARS, USD o BRL
 TIMEZONE = "America/Argentina/Buenos_Aires"
 DASHBOARD_URL = "https://<tu-worker>.workers.dev"
 
+[triggers]
+crons = ["0 12 * * *"] # Diario 09:00 America/Argentina/Buenos_Aires (UTC-3)
+
 [env.staging]
 name = "gasti-wallet-staging"
+
+[env.staging.triggers]
+crons = [] # Sin cron en staging para no duplicar alertas en Telegram
 
 [env.staging.assets]
 directory = "./web/dist"

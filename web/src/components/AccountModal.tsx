@@ -425,7 +425,7 @@ export function AccountModal({
                 </div>
               </div>
               <p className="text-xs text-[#8b95a7]">
-                El cierre define en qué resumen entra cada compra; el vencimiento activa alertas de resumen impago.
+                El cierre define en qué resumen entra cada compra; el vencimiento activa alertas en el tablero y por Telegram.
               </p>
             </div>
           )}

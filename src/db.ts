@@ -1923,6 +1923,30 @@ export async function loadAllDataSnapshot(db: D1Database): Promise<{
   };
 }
 
+export async function loadCardAlertSnapshot(db: D1Database): Promise<{
+  accounts: Account[];
+  cardTransactions: Transaction[];
+  recurringItems: RecurringItem[];
+}> {
+  const [accRes, txRes, recRes] = await db.batch([
+    db.prepare('SELECT * FROM accounts ORDER BY is_default DESC, created_at ASC, name ASC'),
+    db.prepare(
+      `SELECT * FROM transactions WHERE ${SQL_CARD_TX_PREDICATE} ORDER BY occurred_at DESC, created_at DESC`
+    ),
+    db.prepare('SELECT * FROM recurring_items WHERE active = 1 ORDER BY day_of_month ASC, name ASC'),
+  ]);
+
+  const cardTransactions: Transaction[] = ((txRes.results ?? []) as RawTransactionRow[]).map(
+    (row) => ({ ...row, tags: [] })
+  );
+
+  return {
+    accounts: (accRes.results ?? []) as Account[],
+    cardTransactions,
+    recurringItems: (recRes.results ?? []) as RecurringItem[],
+  };
+}
+
 const SQL_PLANNED_LINKED_TOTALS = `
   SELECT t.planned_item_id AS planned_item_id, t.currency, SUM(t.amount) AS total, COUNT(*) AS cnt
   FROM transactions t

@@ -10,6 +10,7 @@ import {
   listRecurringItems,
   listTags,
 } from '../src/db';
+import { CARD_DUE_ALERTS_SENT_KEY, runScheduledCardDueAlerts } from '../src/cardAlerts';
 import { handleTelegramUpdate, type TelegramUpdate } from '../src/telegram';
 import type { Env } from '../src/types';
 import { addMonths, currentMonthInTimezone } from '../src/utils';
@@ -1468,6 +1469,136 @@ describe('Telegram webhook handler integration', () => {
       );
       expect(cbAlert).toContain('tarjeta');
       expect((await getTransactionById(db, incomeTx.id))?.account_id).toBe(wallet.id);
+    });
+  });
+
+  describe('proactive credit card due alerts & /vencimientos command', () => {
+    it('runs /vencimientos command and sends deduplicated proactive Telegram alerts across upcoming -> due_today -> paid lifecycle', async () => {
+      const wallet = await createAccount(db, {
+        name: 'Billetera ARS',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 400000,
+        is_default: 1,
+      });
+      const card = await createAccount(db, {
+        name: 'Visa ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        closing_day: 25,
+        due_day: 10,
+      });
+      await createAccount(db, {
+        name: 'Card Sin Vencimiento',
+        type: 'credit_card',
+        currency: 'USD',
+      });
+
+      await createTransaction(db, {
+        type: 'expense',
+        amount: 125000,
+        account_id: card.id,
+        category_id: 'compras',
+        description: 'Monitor',
+        occurred_at: '2026-11-20',
+        statement_month: '2026-12',
+        source: 'web',
+      });
+
+      // 1. /vencimientos responds with overview + card missing due_day hint
+      await handleTelegramUpdate(env, {
+        update_id: 701,
+        message: {
+          message_id: 9701,
+          from: { id: ALLOWED_USER_NUM },
+          chat: { id: ALLOWED_USER_NUM },
+          text: '/vencimientos',
+        },
+      });
+      const overviewMsg = String(tgCalls.find((c) => c.method === 'sendMessage')?.body?.text ?? '');
+      expect(overviewMsg).toContain('Vencimientos de tarjetas');
+      expect(overviewMsg).toContain('Card Sin Vencimiento');
+
+      // 2. Proactive run 3 days before due date (2026-12-07 -> due 2026-12-10) sends 1 alert
+      tgCalls.length = 0;
+      const run1 = await runScheduledCardDueAlerts(env, { today: '2026-12-07' });
+      expect(run1.sentCount).toBe(1);
+      expect(run1.alerts[0].level).toBe('upcoming');
+      expect(tgCalls.filter((c) => c.method === 'sendMessage')).toHaveLength(1);
+      const alertText1 = String(tgCalls[0].body?.text ?? '');
+      expect(alertText1).toContain('Visa ARS');
+      expect(alertText1).toContain('$ 125.000');
+      expect(alertText1).toContain('vence en 3 días');
+
+      // 3. Running again on 2026-12-08 (still upcoming) is idempotent -> 0 messages sent
+      tgCalls.length = 0;
+      const run2 = await runScheduledCardDueAlerts(env, { today: '2026-12-08' });
+      expect(run2.sentCount).toBe(0);
+      expect(run2.skipped).toBe('no_pending_alerts');
+      expect(tgCalls).toHaveLength(0);
+
+      // 4. On due day (2026-12-10), sends due_today alert
+      const run3 = await runScheduledCardDueAlerts(env, { today: '2026-12-10' });
+      expect(run3.sentCount).toBe(1);
+      expect(run3.alerts[0].level).toBe('due_today');
+      expect(String(tgCalls[0].body?.text ?? '')).toContain('Vencen hoy');
+
+      // 5. After paying the statement, running on 2026-12-11 (past due) sends NOTHING
+      await createTransaction(db, {
+        type: 'transfer',
+        amount: 125000,
+        account_id: wallet.id,
+        to_account_id: card.id,
+        description: 'Pago resumen Dic',
+        occurred_at: '2026-12-10',
+        statement_month: '2026-12',
+        source: 'web',
+      });
+      tgCalls.length = 0;
+      const run4 = await runScheduledCardDueAlerts(env, { today: '2026-12-11' });
+      expect(run4.sentCount).toBe(0);
+      expect(run4.skipped).toBe('no_pending_alerts');
+      expect(tgCalls).toHaveLength(0);
+    });
+
+    it('fails closed when Telegram config is missing and does not persist sent log when Telegram API fails', async () => {
+      const card = await createAccount(db, {
+        name: 'Visa ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        due_day: 10,
+      });
+      await createTransaction(db, {
+        type: 'expense',
+        amount: 50000,
+        account_id: card.id,
+        category_id: 'compras',
+        description: 'Compra',
+        occurred_at: '2026-11-18',
+        statement_month: '2026-12',
+        source: 'web',
+      });
+
+      const missingCfg = await runScheduledCardDueAlerts(
+        makeEnv(db, { ALLOWED_TELEGRAM_USER_ID: '' }),
+        { today: '2026-12-10' }
+      );
+      expect(missingCfg.skipped).toBe('missing_telegram_config');
+      expect(missingCfg.sentCount).toBe(0);
+
+      // Simulate Telegram failure -> rejects and leaves app_settings empty for retry
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(JSON.stringify({ ok: false, description: 'Bad Gateway' }), { status: 502 }))
+      );
+      await expect(runScheduledCardDueAlerts(env, { today: '2026-12-10' })).rejects.toThrow(
+        /Telegram sendMessage failed/
+      );
+      const savedRow = await db
+        .prepare('SELECT value FROM app_settings WHERE key = ?')
+        .bind(CARD_DUE_ALERTS_SENT_KEY)
+        .first<{ value: string }>();
+      expect(savedRow).toBeNull();
     });
   });
 });

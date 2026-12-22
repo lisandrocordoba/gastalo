@@ -9,7 +9,7 @@ import {
   listAccountsWithBalances,
   loadAllDataSnapshot,
 } from '../src/db';
-import app from '../src/index';
+import worker, { app } from '../src/index';
 import { fxSnapshotToRates, resolveFxSnapshot } from '../src/fx';
 import type {
   AccountWithBalance,
@@ -2252,6 +2252,67 @@ describe('Backend HTTP/D1 API integration', () => {
       }>(env, `/api/planned/${plan.id}/commitments`);
       expect(listAfterDel.data.commitments[0].status).toBe('pending');
       expect(listAfterDel.data.commitments[0].paid_transaction_id).toBeNull();
+    });
+
+    it('supports authenticated POST /api/alerts/cards/run dryRun and Cloudflare Worker scheduled() trigger', async () => {
+      const unauth = await app.request('/api/alerts/cards/run', { method: 'POST' }, env);
+      expect(unauth.status).toBe(401);
+
+      const card = (
+        await apiJson<{ account: AccountWithBalance }>(env, '/api/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Mastercard ARS',
+            type: 'credit_card',
+            currency: 'ARS',
+            due_day: 12,
+          }),
+        })
+      ).data.account;
+
+      await apiJson(env, '/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 75000,
+          account_id: card.id,
+          category_id: 'compras',
+          description: 'Teclado',
+          occurred_at: '2026-11-20',
+          statement_month: '2026-12',
+        }),
+      });
+
+      const badDate = await apiJson(env, '/api/alerts/cards/run', {
+        method: 'POST',
+        body: JSON.stringify({ today: '2026-02-30' }),
+      });
+      expect(badDate.status).toBe(400);
+
+      const dryRes = await apiJson<{
+        sentCount: number;
+        skipped?: string;
+        alerts: Array<{ account_id: string; level: string }>;
+        previewHtml?: string;
+      }>(env, '/api/alerts/cards/run', {
+        method: 'POST',
+        body: JSON.stringify({ dryRun: true, today: '2026-12-10' }),
+      });
+      expect(dryRes.status).toBe(200);
+      expect(dryRes.data.skipped).toBe('dry_run');
+      expect(dryRes.data.sentCount).toBe(0);
+      expect(dryRes.data.alerts).toHaveLength(1);
+      expect(dryRes.data.alerts[0].level).toBe('upcoming');
+      expect(dryRes.data.previewHtml).toContain('Mastercard ARS');
+
+      // Exercise module worker scheduled() handler cleanly
+      const { ctx, waitAll } = makeExecutionCtx();
+      await worker.scheduled(
+        { scheduledTime: Date.now(), cron: '0 12 * * *', noRetry() {} } as ScheduledController,
+        makeEnv(db, { ALLOWED_TELEGRAM_USER_ID: '' }),
+        ctx
+      );
+      await waitAll();
     });
   });
 });

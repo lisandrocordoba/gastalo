@@ -20,6 +20,15 @@ import {
   sanitizeParsedIntent,
   sumBatchItemsExact,
 } from '../src/gemini';
+import {
+  cardAlertKey,
+  computeCardDueNotifications,
+  diffCalendarDays,
+  filterUnsentCardDueAlerts,
+  formatCardDueOverviewHtml,
+  formatProactiveCardDueAlertHtml,
+  mergeSentCardDueAlerts,
+} from '../src/cardAlerts';
 import { computeLiquidityPlan, computePlannerContext } from '../src/planner';
 import { computeLiquidityPlan as webComputeLiquidityPlan } from '../web/src/utils/liquidityPlanner';
 import type {
@@ -4031,5 +4040,233 @@ describe('liquidity planner & simulator (computePlannerContext + computeLiquidit
     expect(feb.recurring.map((r) => r.id).sort()).toEqual(['rec_stream_usd', 'rec_wifi']);
     expect(feb.fx_estimated_ars).toBe(7500);
     expect(feb.total_committed).toBe(62500);
+  });
+});
+
+describe('proactive credit card due-date alerts (src/cardAlerts)', () => {
+  it('detects overdue, due_today, cross-month upcoming, unposted USD subscriptions, and deduplicates with 90-day pruning', () => {
+    const accounts: Account[] = [
+      {
+        id: 'wallet_ars',
+        name: 'Billetera ARS',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 500000,
+        color: '#009EE3',
+        is_default: 1,
+        due_day: null,
+        closing_day: null,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_jan1',
+        name: 'Visa ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        color: '#2563EB',
+        is_default: 0,
+        due_day: 1,
+        closing_day: 20,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_today',
+        name: 'Mastercard ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        color: '#7C3AED',
+        is_default: 0,
+        due_day: 29,
+        closing_day: 15,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_usd',
+        name: 'Visa USD',
+        type: 'credit_card',
+        currency: 'USD',
+        initial_balance: 0,
+        color: '#0D9488',
+        is_default: 0,
+        due_day: 31,
+        closing_day: 20,
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_nodue',
+        name: 'Tarjeta Sin Vto',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        color: '#64748B',
+        is_default: 0,
+        due_day: null,
+        closing_day: null,
+        created_at: '2026-01-01',
+      },
+    ];
+
+    const txs: Transaction[] = [
+      // Overdue November statement on card_jan1 (due 2026-11-01, unpaid)
+      {
+        id: 'tx_ov',
+        type: 'expense',
+        amount: 45000,
+        currency: 'ARS',
+        account_id: 'card_jan1',
+        to_account_id: null,
+        to_amount: null,
+        category_id: 'compras',
+        description: 'Compra vieja',
+        occurred_at: '2026-10-10',
+        source: 'web',
+        raw_input: null,
+        telegram_message_id: null,
+        installments_total: null,
+        first_installment_month: null,
+        statement_month: '2026-11',
+        budget_month: null,
+        third_party_name: null,
+        linked_group_id: null,
+        tags: [],
+        created_at: '2026-10-10',
+      },
+      // Cross-month upcoming statement on card_jan1 (due 2027-01-01 -> 3 days from 2026-12-29)
+      {
+        id: 'tx_next_m',
+        type: 'expense',
+        amount: 80000,
+        currency: 'ARS',
+        account_id: 'card_jan1',
+        to_account_id: null,
+        to_amount: null,
+        category_id: 'supermercado',
+        description: 'Compra dic',
+        occurred_at: '2026-12-05',
+        source: 'web',
+        raw_input: null,
+        telegram_message_id: null,
+        installments_total: null,
+        first_installment_month: null,
+        statement_month: '2027-01',
+        budget_month: null,
+        third_party_name: null,
+        linked_group_id: null,
+        tags: [],
+        created_at: '2026-12-05',
+      },
+      // Due today (2026-12-29) on card_today with partial payment (100k - 40k = 60k remaining)
+      {
+        id: 'tx_today_exp',
+        type: 'expense',
+        amount: 100000,
+        currency: 'ARS',
+        account_id: 'card_today',
+        to_account_id: null,
+        to_amount: null,
+        category_id: 'ropa',
+        description: 'Ropa',
+        occurred_at: '2026-11-25',
+        source: 'web',
+        raw_input: null,
+        telegram_message_id: null,
+        installments_total: null,
+        first_installment_month: null,
+        statement_month: '2026-12',
+        budget_month: null,
+        third_party_name: null,
+        linked_group_id: null,
+        tags: [],
+        created_at: '2026-11-25',
+      },
+      {
+        id: 'tx_today_part',
+        type: 'transfer',
+        amount: 40000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'card_today',
+        to_amount: null,
+        category_id: null,
+        description: 'Pago parcial',
+        occurred_at: '2026-12-20',
+        source: 'web',
+        raw_input: null,
+        telegram_message_id: null,
+        installments_total: null,
+        first_installment_month: null,
+        statement_month: '2026-12',
+        budget_month: null,
+        third_party_name: null,
+        linked_group_id: null,
+        tags: [],
+        created_at: '2026-12-20',
+      },
+    ];
+
+    const recurring: RecurringItem[] = [
+      // Unposted USD subscription due 2026-12-31 (2 days away)
+      {
+        id: 'rec_cloud',
+        name: 'Cloud Pro',
+        type: 'expense',
+        amount: 20,
+        currency: 'USD',
+        account_id: 'card_usd',
+        category_id: 'suscripciones',
+        day_of_month: 5,
+        start_month: '2026-12',
+        active: 1,
+        created_at: '2026-11-01',
+      },
+    ];
+
+    const evalRes = computeCardDueNotifications(accounts, txs, recurring, {
+      today: '2026-12-29',
+      leadDays: 3,
+    });
+
+    expect(diffCalendarDays('2026-12-29', '2027-01-01')).toBe(3);
+    expect(evalRes.cards_without_due_day.map((c) => c.id)).toEqual(['card_nodue']);
+
+    // Sorted: overdue -> due_today -> upcoming (by due_date)
+    expect(
+      evalRes.alerts.map((a) => [a.account_id, a.statement_month, a.level, a.days_until_due, a.remaining_due])
+    ).toEqual([
+      ['card_jan1', '2026-11', 'overdue', -58, 45000],
+      ['card_today', '2026-12', 'due_today', 0, 60000],
+      ['card_usd', '2026-12', 'upcoming', 2, 0],
+      ['card_jan1', '2027-01', 'upcoming', 3, 80000],
+    ]);
+    expect(evalRes.alerts[1].status).toBe('partial');
+    expect(evalRes.alerts[2].unposted_recurring_total).toBe(20);
+    expect(evalRes.alerts[2].unposted_recurring_count).toBe(1);
+
+    // Formatters render clean grouped HTML
+    const proactiveHtml = formatProactiveCardDueAlertHtml(evalRes.alerts);
+    expect(proactiveHtml).toContain('Vencidos sin pagar');
+    expect(proactiveHtml).toContain('Vencen hoy');
+    expect(proactiveHtml).toContain('Próximos a vencer');
+    expect(proactiveHtml).toContain('parcial de $ 100.000');
+    expect(proactiveHtml).toContain('US$ 20');
+
+    const overviewHtml = formatCardDueOverviewHtml(evalRes);
+    expect(overviewHtml).toContain('Tarjeta Sin Vto');
+
+    // Deduplication skips already-sent entries and prunes entries older than 90 days
+    const existingLog = {
+      'old_card:2026-08:overdue': '2026-08-15',
+      [cardAlertKey(evalRes.alerts[0])]: '2026-11-02',
+    };
+    const unsent = filterUnsentCardDueAlerts(evalRes.alerts, existingLog);
+    expect(unsent).toHaveLength(3);
+    expect(unsent.some((a) => a.account_id === 'card_jan1' && a.level === 'overdue')).toBe(false);
+
+    const merged = mergeSentCardDueAlerts(existingLog, unsent, '2026-12-29', 90);
+    expect(merged['old_card:2026-08:overdue']).toBeUndefined();
+    expect(merged[cardAlertKey(evalRes.alerts[0])]).toBe('2026-11-02');
+    expect(merged[cardAlertKey(evalRes.alerts[1])]).toBe('2026-12-29');
   });
 });
