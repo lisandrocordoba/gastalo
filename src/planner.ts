@@ -207,8 +207,11 @@ export function computePlannerContext(params: {
 
         const isPastMonth = month < currentMonth;
         const isWithinSixMonths = month <= sixMonthEnd;
+        const dueDate = stmt.due_date ?? getMonthDateRange(month).end;
+        const isOverdue = stmt.is_overdue || (stmt.remaining_due > 0.01 && today > dueDate);
+        // Never project unposted recurring items onto statements that are already past-month or overdue
         const unpostedRecurring =
-          !isPastMonth && isWithinSixMonths
+          !isPastMonth && !isOverdue && isWithinSixMonths
             ? stmt.recurring_items.filter((r) => !r.posted_transaction_id)
             : [];
         const unpostedRecurringTotal = round2(
@@ -216,9 +219,6 @@ export function computePlannerContext(params: {
         );
         const totalOutflow = round2(stmt.remaining_due + unpostedRecurringTotal);
         if (totalOutflow <= 0.01) continue;
-
-        const dueDate = stmt.due_date ?? getMonthDateRange(month).end;
-        const isOverdue = stmt.is_overdue || (stmt.remaining_due > 0.01 && today > dueDate);
         const onePayItems = stmt.items.filter((i) => i.installments_total <= 1);
         const installmentItems = stmt.items.filter((i) => i.installments_total >= 2);
         const onePayCount = onePayItems.length;

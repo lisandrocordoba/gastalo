@@ -659,11 +659,11 @@ export function TransactionList({
                       if ((e.target as HTMLElement).closest('button, a, input, select')) return;
                       onEdit(tx);
                     }}
-                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-1 py-3 transition hover:bg-white/[0.025] first:pt-1 last:pb-1 sm:cursor-default sm:rounded-none sm:px-0 sm:hover:bg-transparent"
+                    className="flex cursor-pointer items-start justify-between gap-3 rounded-xl px-1 py-3 transition hover:bg-white/[0.025] first:pt-1 last:pb-1 sm:cursor-default sm:items-center sm:rounded-none sm:px-0 sm:hover:bg-transparent"
                   >
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
                       <div
-                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[var(--bg-surface-subtle)] text-base"
+                        className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[var(--bg-surface-subtle)] text-base sm:mt-0"
                         style={
                           tx.type === 'investment'
                             ? { borderColor: 'var(--investment-border)' }
@@ -677,41 +677,78 @@ export function TransactionList({
                         <TypeGlyph type={tx.type} catIcon={cat?.icon} />
                       </div>
 
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <p className="truncate text-sm font-medium text-[var(--text-primary)]">
-                            {tx.description}
-                          </p>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline justify-between gap-2 sm:block">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <p className="truncate text-sm font-medium text-[var(--text-primary)]">
+                              {tx.description}
+                            </p>
+                            {tx.installments_total && tx.installments_total > 1 ? (
+                              <span className="hidden rounded-md border border-white/12 bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-subtle)] tabular-nums sm:inline-block">
+                                {tx.installments_total} cuotas
+                              </span>
+                            ) : null}
+                            {tx.statement_month ? (
+                              <span className="hidden rounded-md border border-white/12 bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--text-subtle)] tabular-nums sm:inline-block">
+                                Resumen {formatMonthEs(tx.statement_month)}
+                              </span>
+                            ) : null}
+                            {tx.budget_month && tx.budget_month !== tx.occurred_at.slice(0, 7) ? (
+                              <span className="hidden rounded-md border border-amber-400/35 bg-amber-400/12 px-2 py-0.5 text-xs font-medium text-[var(--warning)] tabular-nums sm:inline-block">
+                                Presupuesto {formatMonthEs(tx.budget_month)}
+                              </span>
+                            ) : null}
+                            {tx.third_party_name ? (
+                              <span className="hidden items-center gap-1 rounded-md border border-[var(--third-party-border)] bg-[var(--third-party-surface)] px-2 py-0.5 text-xs font-medium text-[var(--third-party)] sm:inline-flex">
+                                <Users className="h-3 w-3" aria-hidden="true" />
+                                {tx.third_party_name}
+                              </span>
+                            ) : null}
+                            {linkedPlan ? (
+                              <span className="hidden items-center gap-1 rounded-md border border-[var(--filter-border)] bg-[var(--filter-surface)] px-2 py-0.5 text-xs font-medium text-[var(--filter-ink)] sm:inline-flex">
+                                <Target className="h-3 w-3" aria-hidden="true" />
+                                {linkedPlan.name}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span
+                            className={`shrink-0 text-sm font-semibold tabular-nums sm:hidden ${amountClassForTransaction(
+                              tx.type,
+                              amountDisplay.tone
+                            )}`}
+                          >
+                            {amountDisplay.text}
+                          </span>
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-[#a1a9b8]">
                           {tx.installments_total && tx.installments_total > 1 ? (
-                            <span className="rounded-md border border-white/12 bg-[var(--bg-surface-elevated)] px-2 py-0.5 text-xs font-medium text-[var(--text-subtle)] tabular-nums">
+                            <span className="rounded-md border border-white/12 bg-[var(--bg-surface-elevated)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-subtle)] tabular-nums sm:hidden">
                               {tx.installments_total} cuotas
                             </span>
                           ) : null}
                           {tx.statement_month ? (
-                            <span className="rounded-md border border-white/12 bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--text-subtle)] tabular-nums">
+                            <span className="rounded-md border border-white/12 bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-subtle)] tabular-nums sm:hidden">
                               Resumen {formatMonthEs(tx.statement_month)}
                             </span>
                           ) : null}
                           {tx.budget_month && tx.budget_month !== tx.occurred_at.slice(0, 7) ? (
-                            <span className="rounded-md border border-amber-400/35 bg-amber-400/12 px-2 py-0.5 text-xs font-medium text-[var(--warning)] tabular-nums">
+                            <span className="rounded-md border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning)] tabular-nums sm:hidden">
                               Presupuesto {formatMonthEs(tx.budget_month)}
                             </span>
                           ) : null}
                           {tx.third_party_name ? (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--third-party-border)] bg-[var(--third-party-surface)] px-2 py-0.5 text-xs font-medium text-[var(--third-party)]">
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--third-party-border)] bg-[var(--third-party-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--third-party)] sm:hidden">
                               <Users className="h-3 w-3" aria-hidden="true" />
                               {tx.third_party_name}
                             </span>
                           ) : null}
                           {linkedPlan ? (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--filter-border)] bg-[var(--filter-surface)] px-2 py-0.5 text-xs font-medium text-[var(--filter-ink)]">
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--filter-border)] bg-[var(--filter-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--filter-ink)] sm:hidden">
                               <Target className="h-3 w-3" aria-hidden="true" />
                               {linkedPlan.name}
                             </span>
                           ) : null}
-                        </div>
-
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-[#a1a9b8]">
                           <span className="tabular-nums">{formatDateEs(tx.occurred_at)}</span>
                           <span
                             style={accountPillProps(acc).style}
@@ -793,7 +830,7 @@ export function TransactionList({
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+                    <div className="hidden shrink-0 items-center gap-1.5 sm:flex sm:gap-2">
                       <span
                         className={`text-sm font-semibold tabular-nums ${amountClassForTransaction(
                           tx.type,

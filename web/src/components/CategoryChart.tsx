@@ -143,6 +143,7 @@ export function CategoryChart({
                   innerRadius={56}
                   outerRadius={86}
                   paddingAngle={2}
+                  animationDuration={450}
                   className="cursor-pointer"
                   onClick={(entry) => {
                     const catId =
