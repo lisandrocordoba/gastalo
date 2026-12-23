@@ -99,7 +99,7 @@ export function CurrentStatusBar({ accounts, thirdPartyPending, onInspectThirdPa
                 {item.value}
               </p>
               {showThirdPartyAction ? (
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums">
+                <div className="mt-1 space-y-0.5 text-xs tabular-nums">
                   <button
                     type="button"
                     onClick={onInspectThirdParty}
@@ -111,7 +111,7 @@ export function CurrentStatusBar({ accounts, thirdPartyPending, onInspectThirdPa
                     <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
                   </button>
                   {extraCurrenciesOnly && (
-                    <span className="text-[var(--text-muted)]">· {extraCurrenciesOnly}</span>
+                    <p className="text-[var(--text-muted)]">{extraCurrenciesOnly}</p>
                   )}
                 </div>
               ) : (

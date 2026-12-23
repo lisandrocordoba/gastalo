@@ -4041,6 +4041,111 @@ describe('liquidity planner & simulator (computePlannerContext + computeLiquidit
     expect(feb.fx_estimated_ars).toBe(7500);
     expect(feb.total_committed).toBe(62500);
   });
+
+  it('does not attach unposted card recurring items to overdue statements in computePlannerContext (parity with overdue alerts)', () => {
+    const today = '2026-12-22';
+    const accounts: Account[] = [
+      {
+        id: 'wallet_ars',
+        name: 'Billetera ARS',
+        type: 'wallet',
+        currency: 'ARS',
+        initial_balance: 500000,
+        closing_day: null,
+        due_day: null,
+        is_default: 1,
+        color: '#22c55e',
+        created_at: '2026-01-01',
+      },
+      {
+        id: 'card_ars',
+        name: 'Tarjeta ARS',
+        type: 'credit_card',
+        currency: 'ARS',
+        initial_balance: 0,
+        closing_day: 23,
+        due_day: 9,
+        is_default: 0,
+        color: '#2563eb',
+        created_at: '2026-01-01',
+      },
+    ];
+
+    // Dec statement (due 2026-12-09) has 22,605.16 billed and a 10,000 partial payment -> 12,605.16 overdue
+    const txs: Transaction[] = [
+      makeTx({
+        id: 'tx_nov_charge',
+        type: 'expense',
+        amount: 22605.16,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        description: 'Consumo noviembre',
+        occurred_at: '2026-11-15',
+        statement_month: '2026-12',
+      }),
+      makeTx({
+        id: 'tx_dec_partial',
+        type: 'transfer',
+        amount: 10000,
+        currency: 'ARS',
+        account_id: 'wallet_ars',
+        to_account_id: 'card_ars',
+        description: 'Pago parcial dic',
+        occurred_at: '2026-12-21',
+        statement_month: '2026-12',
+      }),
+    ];
+
+    // Active card recurring starting Dec 2026 that was never posted to Dec statement
+    const recurring: RecurringItem[] = [
+      {
+        id: 'rec_club',
+        name: 'Cuota club',
+        type: 'expense',
+        amount: 23600,
+        currency: 'ARS',
+        account_id: 'card_ars',
+        category_id: 'suscripciones',
+        day_of_month: 10,
+        start_month: '2026-12',
+        active: 1,
+        created_at: '2026-11-01',
+      },
+    ];
+
+    const accountsWithBal = computeAccountBalances(accounts, txs);
+    const overdueAlerts = computeOverdueCardAlerts(accounts, txs, today);
+    const ctx = computePlannerContext({
+      accounts,
+      accountsWithBalances: accountsWithBal,
+      transactions: txs,
+      recurringItems: recurring,
+      plannedItems: [],
+      plannedCommitments: [],
+      thirdPartyPendingArs: 0,
+      fxRates: { usd_to_ars: 1500, brl_to_ars: 250 },
+      today,
+    });
+
+    const decEntry = ctx.upcoming_card_statements.find(
+      (s) => s.account_id === 'card_ars' && s.statement_month === '2026-12'
+    );
+    expect(decEntry).toBeDefined();
+    expect(decEntry!.is_overdue).toBe(true);
+    expect(decEntry!.remaining_due).toBe(12605.16);
+    expect(decEntry!.unposted_recurring_total).toBe(0);
+    expect(decEntry!.unposted_recurring_count).toBe(0);
+    expect(decEntry!.remaining_due).toBe(overdueAlerts[0].remaining_due);
+
+    // Future non-overdue statement (2027-01, due 2027-01-09) STILL projects the unposted recurring item!
+    const janEntry = ctx.upcoming_card_statements.find(
+      (s) => s.account_id === 'card_ars' && s.statement_month === '2027-01'
+    );
+    expect(janEntry).toBeDefined();
+    expect(janEntry!.is_overdue).toBe(false);
+    expect(janEntry!.unposted_recurring_total).toBe(23600);
+    expect(janEntry!.unposted_recurring_count).toBe(1);
+  });
 });
 
 describe('proactive credit card due-date alerts (src/cardAlerts)', () => {

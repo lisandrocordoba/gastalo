@@ -1059,7 +1059,7 @@ export function LiquidityPlannerCard({
                 <button
                   type="button"
                   onClick={onInspectThirdParty}
-                  className="inline-flex items-center gap-1 font-medium text-[var(--third-party)] underline-offset-4 hover:underline"
+                  className="inline-flex min-h-[36px] items-center gap-1 py-1 font-medium text-[var(--third-party)] underline-offset-4 hover:underline sm:min-h-[28px]"
                 >
                   <Users className="h-3 w-3 shrink-0" aria-hidden="true" />
                   <span>Terceros te deben {formatMoney(thirdPartyPendingArs)}</span>
@@ -1618,6 +1618,7 @@ export function LiquidityPlannerCard({
                   const isMenuOpen = openPlanMenuId === item.id;
                   const pendingCommitments = ev.commitments.filter((c) => c.status === 'pending');
                   const isFulfilled =
+                    !ev.is_over_budget &&
                     ev.linked_count > 0 &&
                     ev.remaining_ars <= 0.01 &&
                     ev.pending_commitments_count === 0;
@@ -1730,11 +1731,15 @@ export function LiquidityPlannerCard({
                                   Fuera del horizonte
                                 </span>
                               )}
-                              {isFulfilled && (
+                              {ev.is_over_budget ? (
+                                <span className="rounded-md border border-rose-400/35 bg-rose-400/12 px-1.5 py-0.5 text-[11px] font-medium text-[#f87171]">
+                                  Excedido
+                                </span>
+                              ) : isFulfilled ? (
                                 <span className="rounded-md border border-emerald-400/30 bg-emerald-400/12 px-1.5 py-0.5 text-[11px] font-medium text-[#34d399]">
                                   100% cubierto
                                 </span>
-                              )}
+                              ) : null}
                             </div>
 
                             {item.notes && (
@@ -1762,7 +1767,7 @@ export function LiquidityPlannerCard({
                                   type="button"
                                   aria-expanded={isExpanded}
                                   onClick={() => toggleExpandPlan(item.id)}
-                                  className="inline-flex min-h-[32px] flex-wrap items-center gap-1 py-0.5 text-left text-[11px] text-[var(--text-secondary)] tabular-nums transition hover:text-[var(--text-primary)]"
+                                  className="inline-flex min-h-[36px] flex-wrap items-center gap-1 py-1 text-left text-[11px] text-[var(--text-secondary)] tabular-nums transition hover:text-[var(--text-primary)] sm:min-h-[28px]"
                                 >
                                   <span className="font-medium text-[var(--filter-ink)]">
                                     {ev.linked_count} {ev.linked_count === 1 ? 'mov.' : 'movs.'}
@@ -1816,55 +1821,68 @@ export function LiquidityPlannerCard({
                             {/* Scheduled Commitments List */}
                             {pendingCommitments.length > 0 && (
                               <div className="mt-2 space-y-1.5 border-t border-white/8 pt-2">
-                                {pendingCommitments.map((c) => (
-                                  <div
-                                    key={c.id}
-                                    className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums"
-                                  >
-                                    <div className="flex min-w-0 items-center gap-1.5">
-                                      <CalendarClock
-                                        className="h-3.5 w-3.5 shrink-0 text-[var(--filter-ink)]"
-                                        aria-hidden="true"
-                                      />
-                                      <span className="font-medium text-[var(--text-subtle)]">
-                                        {c.label}
-                                      </span>
-                                      <span className="text-[11px] text-[var(--text-muted)]">
-                                        · {formatShortDateEs(c.due_date)}
-                                      </span>
-                                    </div>
-                                    <div className="flex shrink-0 items-center gap-2">
-                                      <span className="font-semibold text-[var(--text-primary)]">
-                                        {isIncome ? '+' : '-'}
-                                        {formatMoney(c.amount, c.currency)}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => onRealizePlanned(item, c.amount, c)}
-                                        className="min-h-[36px] rounded-lg border border-white/12 bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-subtle)] hover:border-emerald-400/40 hover:text-[#34d399] sm:min-h-[30px]"
-                                      >
-                                        Registrar
-                                      </button>
-                                      {(onRequestDeleteCommitment || onDeleteCommitment) && (
+                                {pendingCommitments.map((c) => {
+                                  const commFxEq =
+                                    c.currency !== 'ARS'
+                                      ? formatFxEquivalent(c.amount, c.currency, fx)
+                                      : null;
+                                  return (
+                                    <div
+                                      key={c.id}
+                                      className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums"
+                                    >
+                                      <div className="flex min-w-0 items-center gap-1.5">
+                                        <CalendarClock
+                                          className="h-3.5 w-3.5 shrink-0 text-[var(--filter-ink)]"
+                                          aria-hidden="true"
+                                        />
+                                        <span className="font-medium text-[var(--text-subtle)]">
+                                          {c.label}
+                                        </span>
+                                        <span className="text-[11px] text-[var(--text-muted)]">
+                                          · {formatShortDateEs(c.due_date)}
+                                        </span>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-2">
+                                        <span className="text-right">
+                                          <span className="font-semibold text-[var(--text-primary)]">
+                                            {isIncome ? '+' : '-'}
+                                            {formatMoney(c.amount, c.currency)}
+                                          </span>
+                                          {commFxEq && (
+                                            <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                                              ({commFxEq})
+                                            </span>
+                                          )}
+                                        </span>
                                         <button
                                           type="button"
-                                          onClick={() => {
-                                            if (onRequestDeleteCommitment) {
-                                              onRequestDeleteCommitment(item, c);
-                                            } else if (onDeleteCommitment) {
-                                              void onDeleteCommitment(item.id, c.id);
-                                            }
-                                          }}
-                                          aria-label={`Eliminar pago agendado ${c.label}`}
-                                          title="Quitar pago agendado"
-                                          className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-rose-400/15 hover:text-[var(--negative)] sm:min-h-[30px] sm:min-w-[30px]"
+                                          onClick={() => onRealizePlanned(item, c.amount, c)}
+                                          className="min-h-[36px] rounded-lg border border-white/12 bg-[var(--bg-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-subtle)] hover:border-emerald-400/40 hover:text-[#34d399] sm:min-h-[30px]"
                                         >
-                                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                          Registrar
                                         </button>
-                                      )}
+                                        {(onRequestDeleteCommitment || onDeleteCommitment) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              if (onRequestDeleteCommitment) {
+                                                onRequestDeleteCommitment(item, c);
+                                              } else if (onDeleteCommitment) {
+                                                void onDeleteCommitment(item.id, c.id);
+                                              }
+                                            }}
+                                            aria-label={`Eliminar pago agendado ${c.label}`}
+                                            title="Quitar pago agendado"
+                                            className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-rose-400/15 hover:text-[var(--negative)] sm:min-h-[30px] sm:min-w-[30px]"
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
-                                  </div>
-                                ))}
+                                  );
+                                })}
                                 {ev.floating_remaining_ars > 0.01 && (
                                   <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
                                     Resto sin agendar: {formatMoney(ev.floating_remaining_ars)} en{' '}

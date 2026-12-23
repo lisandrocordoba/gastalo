@@ -1,6 +1,8 @@
 node_modules/
 web/node_modules/
 web/dist/
+mcp/node_modules/
+mcp/dist/
 .wrangler/
 .dev.vars
 wrangler.toml
